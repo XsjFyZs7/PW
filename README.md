@@ -57,15 +57,12 @@ If you find this work useful in your research, please cite using the following B
 ## 🗂️ Table of Contents
 
 - [Important Notes](#important-notes)
-- [Experimental PointWorld + PI Action Head](#experimental-pointworld--pi-action-head)
-- [Model Architecture](#model-architecture)
-- [Data Schema](#data-schema)
+- [PointWorld + PI Head Quick Guide](#pointworld--pi-head-quick-guide)
 - [Setup](#setup)
 - [Datasets And Checkpoints](#datasets-and-checkpoints)
 - [Training](#training)
 - [Evaluation](#evaluation)
 - [Visualization](#visualization)
-- [Server And Docker Workflow](#server-and-docker-workflow)
 - [Known Limitations](#known-limitations)
 - [Reference Projects And Papers](#reference-projects-and-papers)
 - [Acknowledgements](#acknowledgements)
@@ -82,176 +79,76 @@ If you find this work useful in your research, please cite using the following B
 - `data` is the dataset preparation pipeline branch.
 - Please first prepare the data using the `data` branch. Then return to `main` for training and evaluation.
 
-<a id="experimental-pointworld--pi-action-head"></a>
-## Experimental PointWorld + PI Action Head
+<a id="pointworld--pi-head-quick-guide"></a>
+## PointWorld + PI Head Quick Guide
 
-This private branch adds an optional robot action-trajectory head on top of
-PointWorld. The original PointWorld release predicts future 3D scene point
-flows conditioned on an observed scene and a robot motion trajectory. It is a
-world/dynamics model, not a robot policy. The extension in this branch adds a
-PI-style flow-matching head that predicts the robot's own future action chunk.
+This branch adds an optional Franka action head. Keep these two ideas separate:
 
-The extension is feature-gated and disabled by default:
+| Part | Predicts | Used for |
+|---|---|---|
+| PointWorld | future scene point trajectories | world / scene dynamics |
+| PI-style action head | future robot action chunk | robot policy output |
+
+Action head switch:
 
 ```bash
 --enable_action_head=true
 ```
 
-Current v0.1 action space is Franka single-arm delta end-effector control:
+Current action format:
 
 ```text
-action[t] = [dx, dy, dz, d_rx, d_ry, d_rz, gripper]
+10 steps x 7D = [dx, dy, dz, d_rx, d_ry, d_rz, gripper]
 ```
 
-where `d_rx,d_ry,d_rz` is a rotation-vector delta and `gripper` is `-1` for
-close and `1` for open. The default horizon is 10 future steps.
-
-### Why the action head is not attached after scene dynamics
-
-PointWorld's scene dynamics predictor consumes the future robot point-flow
-trajectory (`robot_flows`) as a condition. If an action head directly reads the
-scene-dynamics output during training, it can leak future robot motion into the
-policy target. This branch avoids that leakage in v0.1:
+Simple model picture:
 
 ```text
-current RGB-D / point cloud / robot state
+RGB-D / point cloud / robot state
         |
 PointWorld scene encoder + current robot tokens
         |
-PI-style flow-matching action head
+PI-style flow-matching head
         |
-future 10-step delta EEF / gripper action chunk
+future Franka delta EEF actions
 ```
 
-The original PointWorld dynamics path is still kept:
+Important detail: the action head only uses current scene/robot tokens. It does
+not read future `robot_flows`, so it avoids leaking the answer during training.
 
-```text
-current scene + candidate robot trajectory
-        |
-PointWorld dynamics predictor
-        |
-future scene point trajectories / confidence
-```
+Main files:
 
-A later closed-loop version can sample candidate action chunks, convert them to
-robot point flows, run PointWorld as a world model, and use scene-dynamics costs
-for reranking or safety filtering.
+| File | Purpose |
+|---|---|
+| `pointworld/base.py` | connects PointWorld and the optional action head |
+| `pointworld/pi_action_head.py` | flow-matching action head and 7D action target builder |
+| `pointworld/losses.py` | adds `action_loss` into the total loss when enabled |
+| `arguments.py` | CLI flags such as `--enable_action_head` |
+| `tests/test_pi_action_head.py` | lightweight smoke tests |
 
-<a id="model-architecture"></a>
-## Model Architecture
+Minimum data needed for action training:
 
-### Original PointWorld path
+| Key | Meaning |
+|---|---|
+| `scene_flows`, `scene_features`, camera tensors | scene observation for PointWorld |
+| `robot_flows`, `robot_features` | robot geometry/state tokens |
+| `right_gripper_pose` | Franka EEF pose `[x, y, z, qx, qy, qz, qw]` |
+| `right_gripper_open` | gripper open/close label |
 
-The original model has three main pieces:
-
-1. `SceneFeatureEncoder` builds per-scene-point features from RGB-D camera
-   inputs and point metadata.
-2. Robot point-flow tokens are built from future robot geometry, projected into
-   the PointWorld channel dimension, and given temporal embeddings.
-3. `DynamicsPredictor` uses PTv3 to fuse scene and robot tokens, then predicts
-   relative future scene point motion and uncertainty:
-
-```text
-outputs["scene_flows"]          # (B, T, Ns, 3)
-outputs["scene_relative_norm"]  # normalized relative scene flow
-outputs["log_var"]              # aleatoric uncertainty
-outputs["confidence"]           # confidence derived from log_var
-```
-
-The release horizon is fixed at:
-
-```text
-CONTEXT_HORIZON = 1
-PRED_HORIZON = 10
-T = 11
-```
-
-### PI-style action head path
-
-The action extension lives in `pointworld/pi_action_head.py` and is connected in
-`BaseModel` when `--enable_action_head=true`.
-
-Inputs to the action head:
-
-```text
-condition_tokens = concat(scene_feat0, robot_feat[:, 0])
-condition_mask   = concat(scene_exists0, robot_exists[:, 0])
-```
-
-Only current-step robot tokens are used. The head does not read future
-`robot_flows` and does not read PointWorld's scene-dynamics prediction.
-
-Training objective:
-
-1. Build 7D delta-EEF labels from `right_gripper_pose` and `right_gripper_open`.
-2. Normalize deltas with `--action_xyz_scale` and `--action_rot_scale`.
-3. Sample flow-matching time `t`.
-4. Interpolate from Gaussian noise to the target action chunk.
-5. Predict velocity with a Transformer decoder conditioned on PointWorld tokens.
-6. Add `action_loss_weight * action_loss` to the original scene-flow loss.
-
-Inference output when the head is enabled:
-
-```text
-outputs["normalized_actions"]  # (B, action_horizon, 7)
-outputs["delta_ee_actions"]    # denormalized Franka delta-EEF actions
-```
-
-<a id="data-schema"></a>
-## Data Schema
-
-### Core PointWorld batch keys
-
-The release dataloader builds padded tensors with existence masks:
-
-| Key | Shape | Meaning |
-|---|---:|---|
-| `scene_flows` | `(B, T, Ns, 3)` | Scene point positions. Future scene positions are masked for context. |
-| `scene_features` | `(B, T, Ns, Ds)` | Gathered scene features such as colors, normals, gripper-open, distance-to-robot. |
-| `scene_exists` | `(B, T, Ns)` | Valid scene-point mask after padding. |
-| `robot_flows` | `(B, T, Nr, 3)` | Robot mesh/point positions through the trajectory. |
-| `robot_features` | `(B, T, Nr, Fr)` | Robot point features such as colors, normals, gripper-open, velocity, acceleration. |
-| `robot_exists` | `(B, T, Nr)` | Valid robot-point mask after padding. |
-| `gt_scene_flows` | `(B, T, Ns, 3)` | Supervision target for future scene point positions. |
-| `gt_scene_flows_relative` | `(B, T, Ns, 3)` | Relative scene point displacement target. |
-| `__domain__` | `List[str]` | Domain string, e.g. `droid` or `behavior`. |
-
-### Action-head supervision keys
-
-The v0.1 action head requires Franka end-effector labels already present in the
-release pipeline:
-
-| Key | Shape | Meaning |
-|---|---:|---|
-| `right_gripper_pose` | `(B, T, 7)` | EEF pose `[x, y, z, qx, qy, qz, qw]`. |
-| `right_gripper_open` | `(B, T, 1)` or `(B, T)` | Gripper open/close state. |
-
-The target builder converts them into:
-
-```text
-delta_xyz[t]    = pose[t+1, :3] - pose[t, :3]
-delta_rot[t]    = rotvec(quat[t+1] * inverse(quat[t]))
-gripper[t]      = 1 if open else -1
-target[t]       = [delta_xyz, delta_rot, gripper]
-```
-
-Default normalization:
-
-```text
-xyz normalized by 0.05 meters
-rotation normalized by 0.25 radians
-gripper kept in [-1, 1]
-```
-
-Relevant CLI knobs:
+Useful command:
 
 ```bash
---action_horizon=10
---action_xyz_scale=0.05
---action_rot_scale=0.25
---action_clip_norm=1.0
---action_condition_max_tokens=1024
+python train.py \
+  --domains=droid \
+  --data_dirs=/path/to/droid/wds \
+  --norm_stats_path=stats/droid \
+  --enable_action_head=true \
+  --action_horizon=10
 ```
+
+For the server, use branch `codex/pointworld-pi-head` and the Docker container
+`pointworld_pi_yz`. Keep code/data/models mounted with `-v`; do not write large
+artifacts into the image.
 
 <a id="setup"></a>
 ## 🛠️ Setup
@@ -436,10 +333,6 @@ Replace `/path/to/droid/wds` and worker/batch settings with values that match yo
 
 ### DROID Training With The PI-Style Action Head
 
-The action head is trained jointly with the original scene-flow objective. The
-original PointWorld loss remains active; `action_loss` is added only when the
-head is enabled and action labels are present in the batch.
-
 ```bash
 python train.py \
   --domains=droid \
@@ -447,36 +340,14 @@ python train.py \
   --norm_stats_path=stats/droid \
   --enable_action_head=true \
   --action_horizon=10 \
-  --action_dim=7 \
   --action_loss_weight=1.0 \
-  --action_head_hidden_dim=256 \
-  --action_head_num_layers=4 \
-  --action_head_num_heads=8 \
-  --action_num_inference_steps=4 \
   --batch_size=<BATCH_SIZE> \
   --num_workers=<NUM_WORKERS> \
   --eval_num_workers=<EVAL_NUM_WORKERS> \
   --eval_freq=-1
 ```
 
-The main action-head logs are:
-
-```text
-action_loss
-action_loss_weighted
-total_loss_with_action
-```
-
-Practical training notes:
-
-- Start from a released or locally trained PointWorld checkpoint if possible,
-  then fine-tune with `--enable_action_head=true`.
-- Keep `--action_condition_max_tokens` modest for first runs; 512 or 1024 is a
-  useful smoke-test range.
-- The v0.1 action target is delta EEF, not joint action. If your controller uses
-  joint commands, add a separate target builder and set a matching action space.
-- The current head is randomly initialized unless you add checkpoint-loading
-  logic for action-head weights.
+Watch `action_loss`, `action_loss_weighted`, and `total_loss_with_action` in logs.
 
 ### Single-Domain Training (BEHAVIOR)
 
@@ -579,10 +450,9 @@ For quicker iteration, you can set `--eval_num_batches=<N>` (for example `100`) 
 
 ### Action-Head Evaluation
 
-Release `eval.py` still reports the original PointWorld scene-flow metrics. When
-`--enable_action_head=true`, the model additionally samples action chunks and
-adds them to the output dictionary, but there is not yet a benchmark rollout
-metric for Franka control success in this repository.
+`eval.py` still reports scene-flow metrics. With `--enable_action_head=true`, it
+also samples action chunks, but this repo does not yet include Franka rollout
+success metrics.
 
 ```bash
 python eval.py \
@@ -594,7 +464,7 @@ python eval.py \
   --eval_num_batches=100
 ```
 
-For action-head development, run the lightweight smoke tests:
+For action-head development, run:
 
 ```bash
 python -m py_compile \
@@ -605,23 +475,6 @@ python -m py_compile \
   tests/test_pi_action_head.py
 
 python -m pytest tests/test_pi_action_head.py -q
-```
-
-If `pytest` is unavailable in a temporary Docker image, the tests can be invoked
-directly:
-
-```bash
-python - <<'PY'
-import runpy
-ns = runpy.run_path("tests/test_pi_action_head.py")
-for name in [
-    "test_build_delta_ee_action_targets_from_gripper_pose",
-    "test_delta_ee_normalization_round_trip",
-    "test_flow_matching_action_head_loss_and_sampling_shapes",
-]:
-    ns[name]()
-    print(f"PASS {name}")
-PY
 ```
 
 ### 2. BEHAVIOR Evaluation (Simulation-Only)
@@ -678,57 +531,6 @@ Runtime behavior:
 - In headless setups, SSH with a terminal attached and forward the viewer port if needed.
 
 If you want to run evaluation without visualization, set `--eval_skip_viz=true` (or leave `--eval_viz_num=-1`).
-
-<a id="server-and-docker-workflow"></a>
-## Server And Docker Workflow
-
-For the current server setup, keep code, model weights, results, and datasets on
-mounted host directories instead of writing them into the Docker image.
-
-Example:
-
-```bash
-docker run -dit \
-  --name pointworld_pi_yz \
-  --gpus all \
-  --ipc=host \
-  --shm-size=128g \
-  -v /home/yangzhao/code/PointWorld:/home/yangzhao/code/PointWorld \
-  -v /home/models:/home/models \
-  -v /home/results:/home/results \
-  -v /home/pub_envs:/home/pub_envs \
-  -v /home/datasets:/home/datasets \
-  -v /home/datasets_2:/home/datasets_2 \
-  starvla-cuda1263:shm-fix \
-  bash
-```
-
-The current development branch is:
-
-```bash
-git checkout codex/pointworld-pi-head
-```
-
-The StarVLA image already contains PyTorch, CUDA, timm, and flash-attn. For
-PointWorld imports, install the missing lightweight/runtime packages inside the
-new container:
-
-```bash
-python -m pip install --no-cache-dir \
-  addict==2.4.0 \
-  spconv-cu124==2.3.8 \
-  pytorch_kinematics==0.7.5 \
-  webdataset==1.0.2 \
-  torch-scatter \
-  -f https://data.pyg.org/whl/torch-2.6.0+cu124.html
-```
-
-Do not develop on `main`. Use feature branches and push regularly:
-
-```bash
-git checkout -B codex/pointworld-pi-head origin/main
-git push -u origin codex/pointworld-pi-head
-```
 
 <a id="known-limitations"></a>
 ## ⚠️ Known Limitations
