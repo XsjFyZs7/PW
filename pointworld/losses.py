@@ -191,6 +191,14 @@ def internal_loss_fn(
     metric_keys = list(metrics.keys())
     log_dict.update(metrics)
 
+    if getattr(model.args, "enable_action_head", False) and "action_loss" in outputs:
+        action_loss = outputs["action_loss"]
+        action_loss_weight = float(getattr(model.args, "action_loss_weight", 1.0))
+        total_loss = total_loss + action_loss_weight * action_loss
+        log_dict["action_loss"] = action_loss.detach().float().item()
+        log_dict["action_loss_weighted"] = (action_loss_weight * action_loss.detach()).float().item()
+        log_dict["total_loss_with_action"] = total_loss.detach().float().item()
+
     log_dict = metrics_utils.collect_per_domain_metrics(
         model.args,
         model.device,

@@ -144,6 +144,41 @@ def parse_args(skip_command_line=False):
     parser.add_argument('--weight_decay', type=float, default=0.01)
     # dynamics
     parser.add_argument('--grid_size', '-gs', type=float, default=0.015)
+    # optional PI-style action trajectory head
+    parser.add_argument('--enable_action_head', type=str, default='false',
+                        help='Enable the PI-style flow-matching action head.')
+    parser.add_argument('--action_horizon', type=int, default=10,
+                        help='Number of future action steps predicted by the action head.')
+    parser.add_argument('--action_dim', type=int, default=7,
+                        help='Franka delta-EEF action dimension: dx,dy,dz,drotvec(3),gripper.')
+    parser.add_argument('--action_loss_weight', type=float, default=1.0,
+                        help='Weight applied to action_loss before adding it to the PointWorld loss.')
+    parser.add_argument('--action_condition_max_tokens', type=int, default=1024,
+                        help='Maximum PointWorld scene+robot tokens used by the action head condition.')
+    parser.add_argument('--action_head_hidden_dim', type=int, default=256,
+                        help='Hidden dimension of the flow-matching action head.')
+    parser.add_argument('--action_head_num_layers', type=int, default=4,
+                        help='Number of transformer decoder layers in the action head.')
+    parser.add_argument('--action_head_num_heads', type=int, default=8,
+                        help='Number of attention heads in the action head.')
+    parser.add_argument('--action_head_dropout', type=float, default=0.1,
+                        help='Dropout used by the action head transformer layers.')
+    parser.add_argument('--action_num_inference_steps', type=int, default=4,
+                        help='Euler integration steps for action sampling.')
+    parser.add_argument('--action_noise_beta_alpha', type=float, default=1.5,
+                        help='Beta alpha for flow-matching timestep sampling.')
+    parser.add_argument('--action_noise_beta_beta', type=float, default=1.0,
+                        help='Beta beta for flow-matching timestep sampling.')
+    parser.add_argument('--action_noise_s', type=float, default=0.999,
+                        help='Flow-matching noise schedule scale.')
+    parser.add_argument('--action_num_timestep_buckets', type=int, default=1000,
+                        help='Number of discrete timestep buckets for action time embeddings.')
+    parser.add_argument('--action_xyz_scale', type=float, default=0.05,
+                        help='Meters mapped to one normalized unit for action delta xyz labels.')
+    parser.add_argument('--action_rot_scale', type=float, default=0.25,
+                        help='Radians mapped to one normalized unit for action delta rotation labels.')
+    parser.add_argument('--action_clip_norm', type=float, default=1.0,
+                        help='Clip normalized action targets to [-value, value]; <=0 disables clipping.')
     # normalization
     parser.add_argument('--norm_stats_path', type=str, default='stats/droid', help='Path to folder containing precomputed JSON files with normalization statistics')
     # scene encoder (release: fixed to DINOv3 ViT-L16 multi-layer 2D)
@@ -269,6 +304,26 @@ def parse_args(skip_command_line=False):
         raise ValueError("--max_train_steps must be positive or -1")
     if args.max_train_steps < -1:
         raise ValueError("--max_train_steps must be -1 or a positive integer")
+
+    if args.enable_action_head:
+        if args.action_dim != 7:
+            raise ValueError(f"--action_dim currently supports only Franka delta-EEF 7D actions, got {args.action_dim}")
+        if args.action_horizon < 1 or args.action_horizon > 10:
+            raise ValueError(f"--action_horizon must be in [1, 10], got {args.action_horizon}")
+        if args.action_condition_max_tokens < 1:
+            raise ValueError(
+                f"--action_condition_max_tokens must be >= 1 when action head is enabled, "
+                f"got {args.action_condition_max_tokens}"
+            )
+        if args.action_head_hidden_dim % args.action_head_num_heads != 0:
+            raise ValueError(
+                "--action_head_hidden_dim must be divisible by --action_head_num_heads "
+                f"(got {args.action_head_hidden_dim} and {args.action_head_num_heads})"
+            )
+        if args.action_num_inference_steps < 1:
+            raise ValueError(f"--action_num_inference_steps must be >= 1, got {args.action_num_inference_steps}")
+        if args.action_xyz_scale <= 0 or args.action_rot_scale <= 0:
+            raise ValueError("--action_xyz_scale and --action_rot_scale must be positive")
 
     if args.train_splits is not None:
         train_splits = [split.strip() for split in args.train_splits.split(',') if split.strip()]

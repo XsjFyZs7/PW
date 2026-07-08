@@ -25,6 +25,13 @@ from pointworld.embeddings import TemporalEmbedding
 from pointworld import norm_stats as norm_stats_utils
 from pointworld import losses as losses_utils
 from pointworld import metrics as metrics_utils
+from pointworld.pi_action_head import (
+    DeltaEEActionScales,
+    FlowMatchingActionHead,
+    build_delta_ee_action_targets,
+    denormalize_delta_ee_actions,
+    normalize_delta_ee_actions,
+)
 from utils import handle_nan_outputs
 
 UNCERTAINTY_LOGVAR_WEIGHT = 1.0
@@ -363,6 +370,34 @@ class BaseModel(nn.Module):
         # ---------------------------- dynamics predictor ---------------------------- #
         self.dynamics_predictor = DynamicsPredictor(args, self.channels, self.T)
 
+        # ---------------------------- optional action head ---------------------------- #
+        self.enable_action_head = bool(getattr(args, "enable_action_head", False))
+        self.action_head = None
+        if self.enable_action_head:
+            action_horizon = int(getattr(args, "action_horizon", PRED_HORIZON))
+            if action_horizon > self.T - 1:
+                raise ValueError(
+                    f"action_horizon ({action_horizon}) cannot exceed prediction horizon ({self.T - 1})"
+                )
+            self.action_scales = DeltaEEActionScales(
+                xyz=float(getattr(args, "action_xyz_scale", 0.05)),
+                rot=float(getattr(args, "action_rot_scale", 0.25)),
+            )
+            self.action_head = FlowMatchingActionHead(
+                condition_dim=self.channels,
+                action_dim=int(getattr(args, "action_dim", 7)),
+                action_horizon=action_horizon,
+                hidden_dim=int(getattr(args, "action_head_hidden_dim", self.channels)),
+                num_layers=int(getattr(args, "action_head_num_layers", 4)),
+                num_heads=int(getattr(args, "action_head_num_heads", 8)),
+                dropout=float(getattr(args, "action_head_dropout", 0.1)),
+                num_inference_steps=int(getattr(args, "action_num_inference_steps", 4)),
+                noise_beta_alpha=float(getattr(args, "action_noise_beta_alpha", 1.5)),
+                noise_beta_beta=float(getattr(args, "action_noise_beta_beta", 1.0)),
+                noise_s=float(getattr(args, "action_noise_s", 0.999)),
+                num_timestep_buckets=int(getattr(args, "action_num_timestep_buckets", 1000)),
+            )
+
         # ---------------------------- normalization stats ---------------------------- #
         self._init_norm_stats()
         
@@ -430,6 +465,72 @@ class BaseModel(nn.Module):
 
         return self.scene_feature_encoder(data_dict)
 
+    def _build_action_condition_tokens(
+        self,
+        scene_feat0,
+        scene_exists0,
+        robot_feat,
+        robot_exists,
+    ):
+        current_robot_feat = robot_feat[:, 0]
+        current_robot_exists = robot_exists[:, 0]
+        tokens = torch.cat([scene_feat0, current_robot_feat], dim=1)
+        mask = torch.cat([scene_exists0, current_robot_exists], dim=1)
+
+        max_tokens = int(getattr(self.args, "action_condition_max_tokens", 1024))
+        if max_tokens > 0 and tokens.shape[1] > max_tokens:
+            indices = torch.linspace(
+                0,
+                tokens.shape[1] - 1,
+                steps=max_tokens,
+                device=tokens.device,
+            ).long()
+            tokens = tokens[:, indices]
+            mask = mask[:, indices]
+        return tokens, mask
+
+    def _maybe_run_action_head(
+        self,
+        out,
+        data_dict,
+        scene_feat0,
+        scene_exists0,
+        robot_feat,
+        robot_exists,
+        training,
+    ):
+        if not self.enable_action_head:
+            return
+
+        condition_tokens, condition_mask = self._build_action_condition_tokens(
+            scene_feat0,
+            scene_exists0,
+            robot_feat,
+            robot_exists,
+        )
+        action_targets = build_delta_ee_action_targets(
+            data_dict,
+            horizon=self.action_head.action_horizon,
+        )
+        if action_targets is not None:
+            action_targets = action_targets.to(device=condition_tokens.device, dtype=condition_tokens.dtype)
+            normalized_targets = normalize_delta_ee_actions(
+                action_targets,
+                self.action_scales,
+                clip=float(getattr(self.args, "action_clip_norm", 1.0)),
+            )
+            out["delta_ee_action_targets"] = action_targets
+            out["normalized_action_targets"] = normalized_targets
+            out["action_loss"] = self.action_head(condition_tokens, condition_mask, normalized_targets)
+
+        if not training:
+            normalized_actions = self.action_head.sample(condition_tokens, condition_mask)
+            out["normalized_actions"] = normalized_actions
+            out["delta_ee_actions"] = denormalize_delta_ee_actions(
+                normalized_actions.float(),
+                self.action_scales,
+            )
+
     # ------------------------------------------------------------------ #
     def forward(self, data_dict, training=True, encoded_scene_feat0=None):
         for name, tensor in data_dict.items():
@@ -485,6 +586,16 @@ class BaseModel(nn.Module):
         out["scene_relative_norm"] = pred_norm
         out["scene_relative"] = pred
         out["scene_flows"] = scene_coord0.unsqueeze(1) + pred  # (B,T,Ns,3)
+
+        self._maybe_run_action_head(
+            out,
+            data_dict,
+            scene_feat0,
+            scene_exists0,
+            robot_feat,
+            robot_exists,
+            training,
+        )
         
         # Check outputs for NaN values with consecutive counting logic
         should_skip_batch, self.consecutive_nan_outputs_count = handle_nan_outputs(
