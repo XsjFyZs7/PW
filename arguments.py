@@ -149,10 +149,14 @@ def parse_args(skip_command_line=False):
                         help='Enable the PI-style flow-matching action head.')
     parser.add_argument('--action_horizon', type=int, default=10,
                         help='Number of future action steps predicted by the action head.')
+    parser.add_argument('--action_target', type=str, default='delta_ee', choices=['delta_ee', 'delta_q'],
+                        help='Action target type: Franka delta-EEF or joint-space delta-q.')
     parser.add_argument('--action_dim', type=int, default=7,
-                        help='Franka delta-EEF action dimension: dx,dy,dz,drotvec(3),gripper.')
+                        help='Action dimension. Franka delta-EEF and delta-q both use 7 by default.')
     parser.add_argument('--action_loss_weight', type=float, default=1.0,
                         help='Weight applied to action_loss before adding it to the PointWorld loss.')
+    parser.add_argument('--action_q_scale', type=float, default=0.25,
+                        help='Radians mapped to one normalized unit for delta-q labels.')
     parser.add_argument('--action_condition_max_tokens', type=int, default=1024,
                         help='Maximum PointWorld scene+robot tokens used by the action head condition.')
     parser.add_argument('--action_head_hidden_dim', type=int, default=256,
@@ -307,7 +311,7 @@ def parse_args(skip_command_line=False):
 
     if args.enable_action_head:
         if args.action_dim != 7:
-            raise ValueError(f"--action_dim currently supports only Franka delta-EEF 7D actions, got {args.action_dim}")
+            raise ValueError(f"--action_dim currently supports only Franka 7D actions, got {args.action_dim}")
         if args.action_horizon < 1 or args.action_horizon > 10:
             raise ValueError(f"--action_horizon must be in [1, 10], got {args.action_horizon}")
         if args.action_condition_max_tokens < 1:
@@ -322,8 +326,12 @@ def parse_args(skip_command_line=False):
             )
         if args.action_num_inference_steps < 1:
             raise ValueError(f"--action_num_inference_steps must be >= 1, got {args.action_num_inference_steps}")
-        if args.action_xyz_scale <= 0 or args.action_rot_scale <= 0:
-            raise ValueError("--action_xyz_scale and --action_rot_scale must be positive")
+        if args.action_target == 'delta_ee':
+            if args.action_xyz_scale <= 0 or args.action_rot_scale <= 0:
+                raise ValueError("--action_xyz_scale and --action_rot_scale must be positive")
+        elif args.action_target == 'delta_q':
+            if args.action_q_scale <= 0:
+                raise ValueError("--action_q_scale must be positive when --action_target=delta_q")
 
     if args.train_splits is not None:
         train_splits = [split.strip() for split in args.train_splits.split(',') if split.strip()]

@@ -4,10 +4,14 @@ import torch
 
 from pointworld.pi_action_head import (
     DeltaEEActionScales,
+    DeltaQActionScales,
     FlowMatchingActionHead,
     build_delta_ee_action_targets,
+    build_delta_q_action_targets,
     denormalize_delta_ee_actions,
+    denormalize_delta_q_actions,
     normalize_delta_ee_actions,
+    normalize_delta_q_actions,
 )
 
 
@@ -45,6 +49,25 @@ def test_delta_ee_normalization_round_trip():
     normalized = normalize_delta_ee_actions(actions, scales, clip=0)
     restored = denormalize_delta_ee_actions(normalized, scales)
 
+    torch.testing.assert_close(restored, actions)
+
+
+def test_build_delta_q_action_targets_from_joint_positions():
+    joints = torch.tensor(
+        [[[0.0] * 7, [0.1] * 7, [0.3] * 7]],
+        dtype=torch.float32,
+    )
+    actions = build_delta_q_action_targets({"joint_positions": joints}, horizon=2)
+    assert actions.shape == (1, 2, 7)
+    torch.testing.assert_close(actions[0, 0], torch.full((7,), 0.1))
+    torch.testing.assert_close(actions[0, 1], torch.full((7,), 0.2))
+
+
+def test_delta_q_normalization_round_trip():
+    scales = DeltaQActionScales(q=0.25)
+    actions = torch.tensor([[[0.25, -0.25, 0.0, 0.125, -0.125, 0.05, -0.05]]])
+    normalized = normalize_delta_q_actions(actions, scales, clip=0)
+    restored = denormalize_delta_q_actions(normalized, scales)
     torch.testing.assert_close(restored, actions)
 
 

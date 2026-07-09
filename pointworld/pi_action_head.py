@@ -28,6 +28,14 @@ class DeltaEEActionScales:
         )
 
 
+@dataclass(frozen=True)
+class DeltaQActionScales:
+    q: float
+
+    def tensor(self, action_dim: int, device, dtype):
+        return torch.full((action_dim,), self.q, device=device, dtype=dtype)
+
+
 class SinusoidalTimeEmbedding(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
@@ -298,6 +306,22 @@ def build_delta_ee_action_targets(data_dict: dict, horizon: int) -> torch.Tensor
     return actions
 
 
+def build_delta_q_action_targets(data_dict: dict, horizon: int) -> torch.Tensor | None:
+    joint_positions = data_dict.get("joint_positions")
+    if joint_positions is None or joint_positions.shape[1] < 2:
+        return None
+
+    joint_positions = joint_positions.float()
+    max_horizon = min(horizon, joint_positions.shape[1] - 1)
+    prev_q = joint_positions[:, :max_horizon]
+    next_q = joint_positions[:, 1 : max_horizon + 1]
+    actions = next_q - prev_q
+    if max_horizon < horizon:
+        pad = actions[:, -1:, :].expand(-1, horizon - max_horizon, -1)
+        actions = torch.cat([actions, pad], dim=1)
+    return actions
+
+
 def normalize_delta_ee_actions(
     actions: torch.Tensor,
     scales: DeltaEEActionScales,
@@ -312,4 +336,21 @@ def normalize_delta_ee_actions(
 
 def denormalize_delta_ee_actions(actions: torch.Tensor, scales: DeltaEEActionScales) -> torch.Tensor:
     scale = scales.tensor(actions.device, actions.dtype)
+    return actions * scale
+
+
+def normalize_delta_q_actions(
+    actions: torch.Tensor,
+    scales: DeltaQActionScales,
+    clip: float | None = 1.0,
+) -> torch.Tensor:
+    scale = scales.tensor(actions.shape[-1], actions.device, actions.dtype)
+    normalized = actions / scale
+    if clip is not None and clip > 0:
+        normalized = normalized.clamp(min=-clip, max=clip)
+    return normalized
+
+
+def denormalize_delta_q_actions(actions: torch.Tensor, scales: DeltaQActionScales) -> torch.Tensor:
+    scale = scales.tensor(actions.shape[-1], actions.device, actions.dtype)
     return actions * scale

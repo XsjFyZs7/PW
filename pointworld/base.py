@@ -27,10 +27,14 @@ from pointworld import losses as losses_utils
 from pointworld import metrics as metrics_utils
 from pointworld.pi_action_head import (
     DeltaEEActionScales,
+    DeltaQActionScales,
     FlowMatchingActionHead,
     build_delta_ee_action_targets,
+    build_delta_q_action_targets,
     denormalize_delta_ee_actions,
+    denormalize_delta_q_actions,
     normalize_delta_ee_actions,
+    normalize_delta_q_actions,
 )
 from utils import handle_nan_outputs
 
@@ -373,16 +377,26 @@ class BaseModel(nn.Module):
         # ---------------------------- optional action head ---------------------------- #
         self.enable_action_head = bool(getattr(args, "enable_action_head", False))
         self.action_head = None
+        self.action_target = str(getattr(args, "action_target", "delta_ee"))
+        self.action_scales = None
+        self.action_q_scales = None
         if self.enable_action_head:
             action_horizon = int(getattr(args, "action_horizon", PRED_HORIZON))
             if action_horizon > self.T - 1:
                 raise ValueError(
                     f"action_horizon ({action_horizon}) cannot exceed prediction horizon ({self.T - 1})"
                 )
-            self.action_scales = DeltaEEActionScales(
-                xyz=float(getattr(args, "action_xyz_scale", 0.05)),
-                rot=float(getattr(args, "action_rot_scale", 0.25)),
-            )
+            if self.action_target == "delta_ee":
+                self.action_scales = DeltaEEActionScales(
+                    xyz=float(getattr(args, "action_xyz_scale", 0.05)),
+                    rot=float(getattr(args, "action_rot_scale", 0.25)),
+                )
+            elif self.action_target == "delta_q":
+                self.action_q_scales = DeltaQActionScales(
+                    q=float(getattr(args, "action_q_scale", 0.25)),
+                )
+            else:
+                raise ValueError(f"Unsupported action_target: {self.action_target}")
             self.action_head = FlowMatchingActionHead(
                 condition_dim=self.channels,
                 action_dim=int(getattr(args, "action_dim", 7)),
@@ -508,28 +522,45 @@ class BaseModel(nn.Module):
             robot_feat,
             robot_exists,
         )
-        action_targets = build_delta_ee_action_targets(
-            data_dict,
-            horizon=self.action_head.action_horizon,
-        )
+        horizon = self.action_head.action_horizon
+        if self.action_target == "delta_q":
+            action_targets = build_delta_q_action_targets(data_dict, horizon=horizon)
+        else:
+            action_targets = build_delta_ee_action_targets(data_dict, horizon=horizon)
+
         if action_targets is not None:
             action_targets = action_targets.to(device=condition_tokens.device, dtype=condition_tokens.dtype)
-            normalized_targets = normalize_delta_ee_actions(
-                action_targets,
-                self.action_scales,
-                clip=float(getattr(self.args, "action_clip_norm", 1.0)),
-            )
-            out["delta_ee_action_targets"] = action_targets
+            if self.action_target == "delta_q":
+                normalized_targets = normalize_delta_q_actions(
+                    action_targets,
+                    self.action_q_scales,
+                    clip=float(getattr(self.args, "action_clip_norm", 1.0)),
+                )
+                out["delta_q_action_targets"] = action_targets
+            else:
+                normalized_targets = normalize_delta_ee_actions(
+                    action_targets,
+                    self.action_scales,
+                    clip=float(getattr(self.args, "action_clip_norm", 1.0)),
+                )
+                out["delta_ee_action_targets"] = action_targets
             out["normalized_action_targets"] = normalized_targets
             out["action_loss"] = self.action_head(condition_tokens, condition_mask, normalized_targets)
 
         if not training:
             normalized_actions = self.action_head.sample(condition_tokens, condition_mask)
             out["normalized_actions"] = normalized_actions
-            out["delta_ee_actions"] = denormalize_delta_ee_actions(
-                normalized_actions.float(),
-                self.action_scales,
-            )
+            out["action_target_type"] = self.action_target
+            if self.action_target == "delta_q":
+                out["delta_q_actions"] = denormalize_delta_q_actions(
+                    normalized_actions.float(),
+                    self.action_q_scales,
+                )
+            else:
+                out["delta_ee_actions"] = denormalize_delta_ee_actions(
+                    normalized_actions.float(),
+                    self.action_scales,
+                )
 
     # ------------------------------------------------------------------ #
     def forward(self, data_dict, training=True, encoded_scene_feat0=None):
