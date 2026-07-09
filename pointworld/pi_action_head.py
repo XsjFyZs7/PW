@@ -306,10 +306,18 @@ def build_delta_ee_action_targets(data_dict: dict, horizon: int) -> torch.Tensor
     return actions
 
 
-def build_delta_q_action_targets(data_dict: dict, horizon: int) -> torch.Tensor | None:
+def build_delta_q_action_targets(data_dict: dict, horizon: int) -> torch.Tensor:
     joint_positions = data_dict.get("joint_positions")
-    if joint_positions is None or joint_positions.shape[1] < 2:
-        return None
+    if joint_positions is None:
+        raise KeyError("delta_q action target requires data_dict['joint_positions']")
+    if not isinstance(joint_positions, torch.Tensor):
+        joint_positions = torch.as_tensor(joint_positions)
+    if joint_positions.ndim != 3:
+        raise ValueError(f"joint_positions must have shape (B, T, 7); got {tuple(joint_positions.shape)}")
+    if joint_positions.shape[-1] != 7:
+        raise ValueError(f"joint_positions last dim must be 7 for Franka; got {joint_positions.shape[-1]}")
+    if joint_positions.shape[1] < 2:
+        raise ValueError("joint_positions must have at least 2 timesteps to build delta-q targets")
 
     joint_positions = joint_positions.float()
     max_horizon = min(horizon, joint_positions.shape[1] - 1)

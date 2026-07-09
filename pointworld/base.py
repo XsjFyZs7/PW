@@ -522,6 +522,8 @@ class BaseModel(nn.Module):
             robot_feat,
             robot_exists,
         )
+        out["action_target_type"] = self.action_target
+
         horizon = self.action_head.action_horizon
         if self.action_target == "delta_q":
             action_targets = build_delta_q_action_targets(data_dict, horizon=horizon)
@@ -550,17 +552,19 @@ class BaseModel(nn.Module):
         if not training:
             normalized_actions = self.action_head.sample(condition_tokens, condition_mask)
             out["normalized_actions"] = normalized_actions
-            out["action_target_type"] = self.action_target
             if self.action_target == "delta_q":
-                out["delta_q_actions"] = denormalize_delta_q_actions(
+                actions = denormalize_delta_q_actions(
                     normalized_actions.float(),
                     self.action_q_scales,
                 )
+                out["delta_q_actions"] = actions
             else:
-                out["delta_ee_actions"] = denormalize_delta_ee_actions(
+                actions = denormalize_delta_ee_actions(
                     normalized_actions.float(),
                     self.action_scales,
                 )
+                out["delta_ee_actions"] = actions
+            out["actions"] = actions
 
     # ------------------------------------------------------------------ #
     def forward(self, data_dict, training=True, encoded_scene_feat0=None):
