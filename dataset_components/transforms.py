@@ -341,7 +341,16 @@ def center_shift(sample):
     sample['robot_flows'] -= shift
     for key in sample.keys():
         if key.endswith('gripper_pose'):
-            sample[key][:, :3] -= shift
+            pose = sample[key]
+            if isinstance(pose, np.ndarray) and pose.ndim == 2 and pose.shape[1] >= 3:
+                pose[:, :3] -= shift
+            elif isinstance(pose, np.ndarray) and pose.ndim == 1 and pose.shape[0] >= 3:
+                pose[:3] -= shift
+            else:
+                raise ValueError(
+                    f"{key} must have shape (T, 7) or (7,) before center_shift, got {getattr(pose, 'shape', None)}"
+                )
+            sample[key] = pose
 
     # TRANSFORM EXTRINSICS: When we translate world coordinates by -shift (P_world_new = P_world - shift),
     # the world transformation matrix is T = [[I, -shift], [0, 1]]
@@ -376,6 +385,37 @@ def make_gt_copy(sample):
     # Make gt copy for scene flows (robot flows are only needed for visualization)
     sample['gt_scene_flows'] = sample['scene_flows'].copy()
     return sample
+
+
+def _coerce_goal_gripper_pose(goal_pose, key_name: str) -> np.ndarray:
+    if not isinstance(goal_pose, np.ndarray):
+        goal_pose = np.asarray(goal_pose)
+    if goal_pose.shape == (7,):
+        return goal_pose.astype(np.float32, copy=True)
+    if goal_pose.ndim == 2 and goal_pose.shape[-1] == 7:
+        return goal_pose[-1].astype(np.float32, copy=True)
+    if goal_pose.ndim == 3 and goal_pose.shape[-2:] == (1, 7):
+        return goal_pose.reshape(7).astype(np.float32, copy=True)
+    raise ValueError(f"{key_name} must have shape (7,), (T, 7), or (1, 7); got {tuple(goal_pose.shape)}")
+
+
+def add_goal_from_terminal_pose(sample: dict):
+    """Materialize goal_gripper_pose from an explicit trajectory-terminal pose."""
+    explicit_goal_keys = (
+        'goal_gripper_pose',
+        'episode_terminal_right_gripper_pose',
+        'terminal_right_gripper_pose',
+        '__goal_gripper_pose__',
+        '__episode_terminal_right_gripper_pose__',
+    )
+    for key in explicit_goal_keys:
+        if key in sample:
+            sample['goal_gripper_pose'] = _coerce_goal_gripper_pose(sample[key], key)
+            return sample
+    raise KeyError(
+        "Missing explicit trajectory goal pose before add_goal_from_terminal_pose. "
+        f"Expected one of: {explicit_goal_keys}"
+    )
 
 
 def sample_and_apply_scene_context_mask(
@@ -853,6 +893,7 @@ __all__ = [
     "center_shift",
     "normalize_colors",
     "make_gt_copy",
+    "add_goal_from_terminal_pose",
     "sample_and_apply_scene_context_mask",
     "compute_flow_derivatives",
     "compute_robot_distances",

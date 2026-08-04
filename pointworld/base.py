@@ -376,7 +376,10 @@ class BaseModel(nn.Module):
 
         # ---------------------------- optional action head ---------------------------- #
         self.enable_action_head = bool(getattr(args, "enable_action_head", False))
+        self.goal_conditioned_action = bool(getattr(args, "goal_conditioned_action", False))
+        self.freeze_pointworld_backbone = bool(getattr(args, "freeze_pointworld_backbone", False))
         self.action_head = None
+        self.goal_encoder = None
         self.action_target = str(getattr(args, "action_target", "delta_ee"))
         self.action_scales = None
         self.action_q_scales = None
@@ -411,12 +414,47 @@ class BaseModel(nn.Module):
                 noise_s=float(getattr(args, "action_noise_s", 0.999)),
                 num_timestep_buckets=int(getattr(args, "action_num_timestep_buckets", 1000)),
             )
+            if self.goal_conditioned_action:
+                self.goal_encoder = MLP(21, self.channels, self.channels)
+
+        if self.freeze_pointworld_backbone:
+            self._freeze_pointworld_backbone()
 
         # ---------------------------- normalization stats ---------------------------- #
         self._init_norm_stats()
         
         # Initialize consecutive NaN outputs counter
         self.consecutive_nan_outputs_count = 0
+
+    def _pointworld_backbone_modules(self):
+        return [
+            self.scene_feature_encoder,
+            self.robot_proj,
+            self.time_embed,
+            self.robot_type_emb,
+            self.dynamics_predictor,
+        ]
+
+    def _freeze_pointworld_backbone(self) -> None:
+        for module in self._pointworld_backbone_modules():
+            if isinstance(module, torch.nn.Parameter):
+                module.requires_grad_(False)
+            else:
+                module.requires_grad_(False)
+                module.eval()
+        if self.action_head is not None:
+            self.action_head.requires_grad_(True)
+        if self.goal_encoder is not None:
+            self.goal_encoder.requires_grad_(True)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.freeze_pointworld_backbone:
+            for module in self._pointworld_backbone_modules():
+                if isinstance(module, torch.nn.Parameter):
+                    continue
+                module.eval()
+        return self
     
     def _init_norm_stats(self) -> None:
         stats = norm_stats_utils.load_norm_stats_from_json(
@@ -481,6 +519,7 @@ class BaseModel(nn.Module):
 
     def _build_action_condition_tokens(
         self,
+        data_dict,
         scene_feat0,
         scene_exists0,
         robot_feat,
@@ -501,6 +540,24 @@ class BaseModel(nn.Module):
             ).long()
             tokens = tokens[:, indices]
             mask = mask[:, indices]
+
+        if self.goal_conditioned_action:
+            if "goal_gripper_pose" not in data_dict:
+                raise KeyError("goal_conditioned_action requires data_dict['goal_gripper_pose']")
+            if "right_gripper_pose" not in data_dict:
+                raise KeyError("goal_conditioned_action requires data_dict['right_gripper_pose']")
+            current_pose = data_dict["right_gripper_pose"][:, 0].to(device=tokens.device, dtype=tokens.dtype)
+            goal_pose = data_dict["goal_gripper_pose"].to(device=tokens.device, dtype=tokens.dtype)
+            if goal_pose.ndim == 3 and goal_pose.shape[1] == 1:
+                goal_pose = goal_pose.squeeze(1)
+            if goal_pose.ndim != 2 or goal_pose.shape[-1] != 7:
+                raise ValueError(f"goal_gripper_pose must have shape (B, 7) or (B, 1, 7), got {tuple(goal_pose.shape)}")
+            goal_delta = goal_pose - current_pose
+            goal_input = torch.cat([current_pose, goal_pose, goal_delta], dim=-1)
+            goal_token = self.goal_encoder(goal_input).unsqueeze(1)
+            goal_mask = torch.ones((tokens.shape[0], 1), dtype=torch.bool, device=tokens.device)
+            tokens = torch.cat([tokens, goal_token], dim=1)
+            mask = torch.cat([mask, goal_mask], dim=1)
         return tokens, mask
 
     def _maybe_run_action_head(
@@ -517,6 +574,7 @@ class BaseModel(nn.Module):
             return
 
         condition_tokens, condition_mask = self._build_action_condition_tokens(
+            data_dict,
             scene_feat0,
             scene_exists0,
             robot_feat,
@@ -548,6 +606,22 @@ class BaseModel(nn.Module):
                 out["delta_ee_action_targets"] = action_targets
             out["normalized_action_targets"] = normalized_targets
             out["action_loss"] = self.action_head(condition_tokens, condition_mask, normalized_targets)
+
+        need_action_rollout_loss = (
+            training
+            and self.action_target == "delta_ee"
+            and (
+                float(getattr(self.args, "goal_loss_weight", 0.0)) > 0.0
+                or float(getattr(self.args, "progress_loss_weight", 0.0)) > 0.0
+            )
+        )
+        if need_action_rollout_loss:
+            normalized_actions_for_loss = self.action_head.sample_with_grad(condition_tokens, condition_mask)
+            out["normalized_actions_for_loss"] = normalized_actions_for_loss
+            out["delta_ee_actions_for_loss"] = denormalize_delta_ee_actions(
+                normalized_actions_for_loss,
+                self.action_scales,
+            )
 
         if not training:
             normalized_actions = self.action_head.sample(condition_tokens, condition_mask)

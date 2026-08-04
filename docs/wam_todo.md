@@ -1,166 +1,53 @@
-# 同事的实现是怎么做的（对应 README#L86-155）
+# WAM TODO：Goal-Conditioned 安全到达最小可行方案
 
-## 1) 他做了什么：在 PointWorld 上“加了一条可选的 PI-style flow-matching action head 分支”
-核心思想：
-- 保留原本的 PointWorld（预测 future scene point trajectories / scene flow world model）
-- 额外加一个 action head，用 PointWorld 的 **tokens** 作为条件，预测 **未来 action chunk**
-- 通过 CLI 开关启用：`--enable_action_head=true`
+## 为什么替换旧内容
+- 旧文档聚焦 `delta_q / delta_ee` target 扩展，不再是当前主目标。
+- 当前任务是“静态桌面场景下，机械臂安全到达指定位置”，语言不是必要条件，目标位姿才是核心条件。
+- 以现有 `PointWorld + PI-style action head` 为基准，最小可行方案应改为：冻结 PointWorld 主干，只训练 `goal-conditioned action decoder`，并移除原始 `scene loss`。
 
-对应文件与职责（README 里列的那张表是真实存在的）：
-- `pointworld/base.py`：把 action head 挂到 BaseModel 里，并在 forward 里跑它  
-  - 见 `BaseModel.__init__` 的 optional action head 初始化：
-    - [`base.py#L373-L400`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L373-L400)
-  - 见 forward 中调用 action head：
-    - [`base.py#L590-L598`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L590-L598)
-- `pointworld/pi_action_head.py`：action head 网络 + action target builder（从 gripper pose 生成 7D delta-EEF label）  
-  - [`pi_action_head.py#L78-L230`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L78-L230)
-  - target builder：[`pi_action_head.py#L266-L299`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L266-L299)
-- `pointworld/losses.py`：把 `action_loss` 加进 total loss（受 `--action_loss_weight` 控制）  
-  - [`losses.py#L194-L201`](file:///home/wangyuhan/PointWorld/pointworld/losses.py#L194-L201)
-- `arguments.py`：新增 CLI flags（enable_action_head / horizon / dim / head 配置等）  
-  - [`arguments.py#L147-L180`](file:///home/wangyuhan/PointWorld/arguments.py#L147-L180)
-  - 并做约束：目前 `action_dim` **只允许 7**，`action_horizon` **只允许 1..10**  
-    - [`arguments.py#L308-L327`](file:///home/wangyuhan/PointWorld/arguments.py#L308-L327)
-- `tests/test_pi_action_head.py`：提供 smoke test（target builder / normalization / head loss&sampling 形状）  
-  - [`test_pi_action_head.py`](file:///home/wangyuhan/PointWorld/tests/test_pi_action_head.py)
+## 方案定义
+- 输入：当前 scene/robot tokens + `goal_gripper_pose`（目标末端位姿）。
+- 输出：未来 `delta_ee action chunk`。
+- 训练：只保留 action 相关损失，不再优化 scene flow world model。
+- 推理：每次执行前 `1~2` 步，随后重新感知与重规划；不做 safety shield，用于验证模型原本能力。
 
----
+## P0 待办
 
-## 2) 模型架构长什么样（真实代码意义上的）
-### 2.1 PointWorld 主干（原本就有）
-- SceneFeatureEncoder（2D/多相机）得到 `scene_feat0`（每个 scene point 一个 token）
-- Robot tokens：把 `robot_features` 通过 `robot_proj` + `TemporalEmbedding` 得到 `robot_feat`（每个 robot point 一个 token）
-- DynamicsPredictor（PTv3）吃 “scene+robot(全时序)” tokens，输出 `scene flow`（每个 scene point 的未来位移）
+### P0 代码修改清单（表格）
 
-对应：
-- SceneFeatureEncoder 初始化：[`base.py#L355-L361`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L355-L361)
-- robot token 构造：[`base.py#L568-L574`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L568-L574)
-- world model 输出：`out["scene_flows"]` 等：[`base.py#L576-L589`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L576-L589)
+| 模块 | 需要修改的文件 | 关键位置/接口 | 预期功能 | 计划怎么改（最小实现路径） | 验收点 |
+|---|---|---|---|---|---|
+| CLI 参数 | `/home/wangyuhan/PointWorld/arguments.py` | `parse_args()` 参数定义与校验区 | 打开 goal-conditioned 模式；支持冻结主干；支持关闭 scene loss；控制 goal/progress loss 权重 | 增加 flags：`--goal_conditioned_action`、`--freeze_pointworld_backbone`、`--train_scene_loss`、`--goal_loss_weight`、`--progress_loss_weight`；在 args 校验阶段保证当 `goal_conditioned_action=true` 时必须能从 batch 读到 `goal_gripper_pose` | CLI 能解析；默认行为不变；开关组合不会触发现有校验错误 |
+| 数据加载（goal 派生） | `/home/wangyuhan/PointWorld/dataset_components/pipeline.py` | `sample_transform_pipeline()` 末段 `.map(...).map(convert_to_tensors)` 前 | 在不改原始 WDS `.tar` 的前提下，在 sample/batch 中补齐 `goal_gripper_pose` | 新增一个 transform（例如 `add_goal_from_terminal_pose(sample)`）：从 `right_gripper_pose` 取末帧 pose 作为 `(7,)` 或 `(1,7)` 写入 `sample['goal_gripper_pose']`；放在 `convert_to_tensors` 前（np 阶段）或后（torch 阶段二选一，优先放前） | 不改 tar 也能训练；batch 里稳定存在 `goal_gripper_pose`，shape 为 `(B,7)` 或 `(B,1,7)` |
+| 数据契约（collate） | `/home/wangyuhan/PointWorld/dataset_components/collate.py` | `custom_collate_fn()` 叠加逻辑 | 让 `goal_gripper_pose` 被正确 stack 到 batch；不参与点 padding | 只要 `goal_gripper_pose` 是 tensor 且形状固定（推荐 `(7,)`），现有 stack 逻辑即可工作；若出现 shape 不一致（例如有的样本是 `(7,)` 有的 `(1,7)`），在派生 transform 里强制统一形状 | `custom_collate_fn` 不报 shape mismatch；`goal_gripper_pose` 在 batch 中可直接 `.to(device)` |
+| 模型条件（goal token） | `/home/wangyuhan/PointWorld/pointworld/base.py` | `BaseModel.__init__`、`_build_action_condition_tokens()`、`_maybe_run_action_head()` | action head 变为 goal-conditioned：condition_tokens = scene tokens + robot(t=0) tokens + goal token | 增加 `goal_encoder`（MLP）：输入拼接 `[current_pose(7), goal_pose(7), delta(7)]`（或 `delta_xyz(3)+delta_rotvec(3)`）输出维度 `C=args.predictor_dim`；在 `_build_action_condition_tokens()` 里读取 `goal_gripper_pose` 与 `right_gripper_pose[:,0]` 构造 goal token，并将其 concat 到 tokens 最后一项；mask 对 goal token 恒 True | `enable_action_head=true & goal_conditioned_action=true` 时，outputs 中依然产生 `action_loss`；condition_tokens 长度比原来多 1 |
+| 冻结主干 | `/home/wangyuhan/PointWorld/pointworld/base.py` | `BaseModel.__init__` 末尾或单独 helper | 只训练 `action_head + goal_encoder`，PointWorld 主干仅作为固定 token encoder | 当 `freeze_pointworld_backbone=true`：对 `scene_feature_encoder`、`robot_proj`、`time_embed`、`robot_type_emb`、`dynamics_predictor` 执行 `requires_grad_(False)`；确保 `action_head` 与 `goal_encoder` 为 `True`；将冻结模块置为 `eval()` 以固定 BN/DropPath 行为 | 训练时仅这些参数有梯度；优化器参数数量显著减少 |
+| 去除 scene loss | `/home/wangyuhan/PointWorld/pointworld/losses.py` | `loss_fn()`/`internal_loss_fn()` 路径 | `train_scene_loss=false` 时不计算 scene-flow loss，total_loss 只由 action 与 goal/progress 构成 | 在 `loss_fn` 内根据 `args.train_scene_loss` 分支：false 时跳过 `compute_single_output_loss` 与相关 metrics 的依赖项，仅保留 action loss；同时新增 goal/progress loss（只依赖 `goal_gripper_pose`、`right_gripper_pose`、预测 actions/或预测末端位姿）并写入 log_dict | `train_scene_loss=false` 时总 loss 不含 scene 项；日志中仍有 `action_loss`、以及新增 `goal_loss/progress_loss` |
+| Trainer/优化器 | `/home/wangyuhan/PointWorld/training/trainer.py` | `_create_optimizer()` 与日志汇总 | 确保优化器只更新可训练参数，并记录新 loss 项 | `_create_optimizer` 已过滤 `requires_grad`，只需确保冻结逻辑先于创建优化器；日志侧移除任何 `safety_loss` 预期，补充 `goal_loss/progress_loss` | 优化器参数数量符合预期；wandb/print 中出现新 loss 字段 |
+| 单测 | `/home/wangyuhan/PointWorld/tests/test_pi_action_head.py` | pytest | 防止 goal 维度/冻结/scene loss 分支回归 | 增加：1) goal 派生函数输出 shape 测试；2) 冻结后主干参数 `requires_grad=False` 测试；3) `train_scene_loss=false` 时 `loss_fn` 返回的 total_loss 只含 action+goal/progress（可用 dummy batch） | `pytest -q` 通过；关键行为在 CI/本地可复现 |
 
-### 2.2 Action head 分支（同事新增的）
-- 条件输入不是原始 RGB/点云，而是 **PointWorld 的 token 序列**
-- 条件 tokens 的构造方式非常关键：**只用当前时刻的 robot tokens（t=0），避免泄漏未来**
-  - 代码明确写死只取 `robot_feat[:,0]` 和 `robot_exists[:,0]`
-  - 然后把 `scene_feat0` 与 `current_robot_feat` concat 成 `condition_tokens`
+### P0 数据契约（最终落到 batch 的 key）
+- 必须存在：`goal_gripper_pose`（终点 goal 派生），shape `(B,7)` 或 `(B,1,7)`，7 = `[x,y,z,qx,qy,qz,qw]`
+- 必须存在：`right_gripper_pose`（用于 current pose 与 action label），shape `(B,T,7)`
+- 不要求：原始 WDS `.tar` 内包含 `goal_gripper_pose.npy`（默认 dataloader/pipeline 派生生成）
 
-对应：
-- token 构造函数：[`base.py#L468-L490`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L468-L490)
-  - `current_robot_feat = robot_feat[:, 0]`
-  - `tokens = cat([scene_feat0, current_robot_feat], dim=1)`
-  - 并支持 `--action_condition_max_tokens` 进行均匀抽样下采样（避免 token 太多）
+## 冻结主干与去除 scene loss 的明确要求
+- 冻结 PointWorld 主干的目的：把它当成固定的 token encoder，减少训练不稳定和数据需求，避免为当前任务继续学习 scene prediction。
+- 需要冻结的模块：`scene_feature_encoder`、`robot_proj`、`time_embed`、`robot_type_emb`、`dynamics_predictor`。
+- 不冻结的模块：新增 `goal encoder`、现有 `action_head`。
+- 去除 scene loss 的含义：训练时不再让 `scene_flows / log_var / confidence` 参与优化目标；这些输出可以保留用于兼容或可视化，但不进入 `total_loss`。
+- 明确不做 safety shield：训练与评估都不额外加几何规则过滤，用于验证模型本体能否学会“能过就过/不能过就停/需要先后退再绕”。
 
-- action head 本体是一个 flow-matching velocity 网络：
-  - `condition_tokens` 先投影到 hidden_dim
-  - 输入 action 侧：`noisy_actions` + time embedding，经 TransformerDecoder 对 condition 做 cross-attn
-  - 输出 velocity，训练目标是 `target_velocity = actions - noise`
-  - loss 是 `MSE(pred_velocity, target_velocity)`（标准 flow matching 回归速度场）
+## P1 待办
+- 增加 `stop` 样本/标签支持，用于“缝隙太小则停在前面”的情形。
+- 记录 `normalized_action_targets` 的均值、方差、clip_ratio，便于排查尺度问题。
 
-对应：
-- head 结构：[`pi_action_head.py#L78-L133`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L78-L133)
-- 训练 forward（构造 noisy_actions + target_velocity）：[`pi_action_head.py#L178-L202`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L178-L202)
-- 推理 sample（Euler 积分 num_inference_steps 步）：[`pi_action_head.py#L203-L229`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L203-L229)
+## 验收标准
+- 训练时仅 `action_head + goal_encoder` 有梯度。
+- `train_scene_loss=false` 时，`total_loss` 不包含 scene loss。
+- `goal_gripper_pose` 数据契约满足：坐标系一致，形状正确，来源规则可复现。
+- 给定目标位姿后，模型能输出稳定的闭环局部动作 chunk。
+- 对不可通行情形，策略能在 stop 数据/损失作用下停住而不是硬挤（不依赖 safety shield）。
 
----
 
-## 3) 数据流怎么传递（训练 / 推理分别看）
 
-### 3.1 训练时（training=True）
-1) 走完整 PointWorld world model，得到 scene flow 输出（用于原来的 scene loss）
-2) 同时触发 `_maybe_run_action_head(...)`：
-   - 构造 condition_tokens = scene_feat0 + robot_feat(t=0)
-   - 从 data_dict 里构造 action_targets（7D delta-EEF）：
-     - 用 `right_gripper_pose` 的相邻帧差分得到 `delta_xyz` 和 `delta_rotvec`
-     - 用 `right_gripper_open`（或 `gripper_positions` fallback）得到 gripper（阈值化成 ±1）
-   - 把 targets 归一化（按 `--action_xyz_scale/--action_rot_scale`）并 clip
-   - `out["action_loss"] = action_head(condition_tokens, mask, normalized_targets)`
-
-对应：
-- action head 在 BaseModel.forward 里被调用：[`base.py#L590-L598`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L590-L598)
-- 构造 targets + action_loss：[`base.py#L511-L525`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L511-L525)
-- targets builder 细节：[`pi_action_head.py#L266-L299`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L266-L299)
-
-3) loss 汇总：
-- 原本 total_loss 是 scene-flow 的损失
-- 如果 enable_action_head 且 outputs 里有 action_loss，则：
-  - `total_loss += action_loss_weight * action_loss`
-
-对应：
-- [`losses.py#L194-L201`](file:///home/wangyuhan/PointWorld/pointworld/losses.py#L194-L201)
-
-### 3.2 推理/评估时（training=False）
-- 仍然会跑 world model（scene flow）
-- action head 会走 sample 分支：
-  - `normalized_actions = action_head.sample(condition_tokens, mask)`
-  - `delta_ee_actions = denormalize(...)`
-  - 写进输出 dict：`out["delta_ee_actions"]`
-
-对应：
-- [`base.py#L526-L533`](file:///home/wangyuhan/PointWorld/pointworld/base.py#L526-L533)
-
----
-
-## 4) 你要怎么为它做数据匹配（最具体的 keys / shapes）
-
-### 4.1 action head 训练最低必需数据（从代码行为推导）
-action targets 构造函数 `build_delta_ee_action_targets(data_dict, horizon)` 的输入要求：
-- 必须提供：
-  - `right_gripper_pose`: shape `(B, T_pose, 7)`，7 = `[x,y,z,qx,qy,qz,qw]`  
-    - 见 [`pi_action_head.py#L268-L281`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L268-L281)
-  - `right_gripper_open`: shape `(B, T_pose, 1)`，或提供 `gripper_positions` 作为 fallback  
-    - 见 [`pi_action_head.py#L283-L293`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L283-L293)
-
-否则 `build_delta_ee_action_targets` 会返回 None，导致训练时不会产生 action_loss（action head 形同未训练）。
-
-### 4.2 与 action_horizon 的对齐规则
-- `max_horizon = min(horizon, pose.shape[1]-1)`，不够会 pad 最后一步复制  
-  - [`pi_action_head.py#L273-L298`](file:///home/wangyuhan/PointWorld/pointworld/pi_action_head.py#L273-L298)
-所以：
-- 你应保证 `right_gripper_pose` 至少有 `horizon+1` 帧，才能让 targets “真实覆盖” horizon
-
-### 4.3 与 PointWorld tokens 的对齐（条件侧）
-action head 条件 tokens 来自：
-- `scene_feat0`：由 SceneFeatureEncoder 从相机数据、scene points生成
-- `robot_feat[:,0]`：由 `robot_features[:,0]` 投影 + time embedding 生成
-所以你还必须满足 PointWorld 原本的数据契约（否则 scene_feat0/robot_feat 也出不来）：
-- `scene_flows / scene_features / scene_exists`（以及相机 tensors，SceneFeatureEncoder 会用到）
-- `robot_flows / robot_features / robot_exists`
-- `__domain__` 等
-
-这些你原 pipeline 已经在提供（见 `final_fields` 包含 joint/gripper/robot/scene/camera 等：[`pipeline.py#L167-L200`](file:///home/wangyuhan/PointWorld/dataset_components/pipeline.py#L167-L200)）
-
----
-
-## 5) 重要差异：你想要“关节空间 chunk”，但同事实现的是“delta-EEF chunk”
-- README 里写的 current action format 是 10x7D delta-EEF
-- `arguments.py` 也强制 `--action_dim == 7`（不支持 joint dim）
-  - [`arguments.py#L308-L313`](file:///home/wangyuhan/PointWorld/arguments.py#L308-L313)
-- targets builder 也是从 `right_gripper_pose/right_gripper_open` 构造的，不是从 `joint_positions` 构造
-
-因此你要做数据匹配，优先要保证：
-- 你的数据能产出 `right_gripper_pose/right_gripper_open`
-- 如果你手头只有 `joint_positions`，你需要在数据生成阶段用 FK（正运动学）把 joint → EEF pose 写入样本（或改 action head 走 joint targets，但那属于下一步改代码）
-
----
-
-## 6) 你该怎么验证数据匹配是否正确（最小自测）
-- 先跑 smoke test（同事已经给了）：
-  - `python -m pytest tests/test_pi_action_head.py -q`
-  - 见 [`README.md` 后面也提到了](file:///home/wangyuhan/PointWorld/README.md)
-
-- 在训练时观察 wandb/log：
-  - `action_loss` / `action_loss_weighted` 是否出现（来自 losses.py 的 log_dict）
-  - 如果一直没有，多半是 `build_delta_ee_action_targets` 返回了 None（缺 key 或 shape 不对）
-
-| Priority | Task | Files | Key Changes | Acceptance Criteria |
-|---|---|---|---|---|
-| P0 | 新增 action target 选择开关（Δq vs delta-EEF） | `/home/wangyuhan/PointWorld/arguments.py` | 新增 `--action_target`（`delta_ee` 默认 / `delta_q` 可选）；新增 `--action_q_scale`；在参数校验中按模式检查（`delta_ee` 保持现状；`delta_q` 要求 q_scale>0，horizon 合法） | CLI 能正常解析；`--enable_action_head=true --action_target=delta_q` 不报参数校验错误；默认行为不变 |
-| P0 | 新增 Δq chunk target builder | `/home/wangyuhan/PointWorld/pointworld/pi_action_head.py` | 增加 `build_delta_q_action_targets(data_dict, horizon)`：从 `joint_positions` 构造 `Δq = q[t+1]-q[t]`，输出 `(B,H,7)`；不足 horizon 时 pad；返回 None 的条件明确 | 在单元测试中验证 shape 与数值差分正确；缺 key/shape 错误时行为可预期（返回 None 或显式异常，按你们约定） |
-| P0 | 新增 Δq 归一化/反归一化 | `/home/wangyuhan/PointWorld/pointworld/pi_action_head.py` | 增加 `normalize_delta_q_actions(actions, q_scale, clip)` 与 `denormalize_delta_q_actions(actions, q_scale)`（或 dataclass scales），和现有 delta-EEF 风格一致 | round-trip（normalize→denormalize）误差可忽略；clip 生效 |
-| P0 | BaseModel 中按开关切换 targets builder，并产出 action_loss | `/home/wangyuhan/PointWorld/pointworld/base.py` | 在 `_maybe_run_action_head` 内根据 `args.action_target` 选择 `build_delta_ee_action_targets` 或 `build_delta_q_action_targets`；按模式调用对应 normalize；写入 `out["action_loss"]`、`out["normalized_action_targets"]`、原始 targets（例如 `out["delta_q_action_targets"]`） | 训练时 `action_loss` 出现在 log_dict（见 losses.py 逻辑）；`delta_q` 模式下 loss 非 NaN 且随训练下降；`delta_ee` 模式不受影响 |
-| P0 | 推理时输出 Δq actions（并保留 delta-EEF 兼容） | `/home/wangyuhan/PointWorld/pointworld/base.py` | `training=False` 时对 sampled normalized actions 做 denormalize；按模式写 `out["delta_q_actions"]` 或 `out["delta_ee_actions"]`；建议补一个 `out["action_target_type"]` 标识 | eval/infer 输出包含正确 key；下游不会误读 action 语义 |
-| P0 | 新增 Δq 的 smoke test | `/home/wangyuhan/PointWorld/tests/test_pi_action_head.py` | 增加 `test_build_delta_q_action_targets_from_joint_positions` + `test_delta_q_normalization_round_trip` | `pytest tests/test_pi_action_head.py -q` 通过 |
-| P1 | 输出 schema 更稳（防止 server/脚本误用） | `/home/wangyuhan/PointWorld/pointworld/base.py`（可选再影响 eval 脚本） | 在 outputs 里增加 `action_target_type`；统一一个通用输出键如 `out["actions"]`（可选）并保留旧键作为兼容层 | 旧代码消费 `delta_ee_actions` 仍可用；新代码可通过 `action_target_type` 自动分派 |
-| P1 | 增加 action 统计日志（快速发现尺度/clip 问题） | `/home/wangyuhan/PointWorld/pointworld/losses.py` 或 trainer logging | 记录 `mean/std/max_abs/clip_ratio`（对 `normalized_action_targets` 或 `normalized_actions`） | 训练日志能看到 action 分布与 clip 比例；出现数据异常时可快速定位 |
-| P1 | 数据契约 fail-fast（Δq 模式必须有 joint_positions） | `/home/wangyuhan/PointWorld/pointworld/base.py` 或 targets builder | `action_target=delta_q` 时，如果 `joint_positions` 缺失或维度不对，直接抛出明确错误（或清晰地跳过并报警，但建议 fail-fast） | 数据缺失时立刻定位原因，不出现“悄悄没 action_loss”的 silent failure |
-| P2 | Δq 模式加入 gripper（可选） | `/home/wangyuhan/PointWorld/arguments.py`, `/home/wangyuhan/PointWorld/pointworld/pi_action_head.py`, `/home/wangyuhan/PointWorld/pointworld/base.py` | 新增 `--action_include_gripper`；`action_dim` 支持 8（7 joint + 1 gripper）；targets 从 `gripper_positions` 或 `right_gripper_open` 拼到最后一维；归一化尺度与阈值规则对齐 | `delta_q`+gripper 模式训练稳定；推理输出维度正确；与下游控制接口对齐 |
-| P2 | 增加关节限幅/平滑正则（可选） | `/home/wangyuhan/PointWorld/pointworld/losses.py`（或新增 action loss helper） | 在 action_loss 上增加 `Δa` 平滑项或 max_abs penalty（不改变主干） | 轨迹抖动下降；不明显牺牲任务成功率 |

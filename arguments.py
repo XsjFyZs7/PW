@@ -183,6 +183,16 @@ def parse_args(skip_command_line=False):
                         help='Radians mapped to one normalized unit for action delta rotation labels.')
     parser.add_argument('--action_clip_norm', type=float, default=1.0,
                         help='Clip normalized action targets to [-value, value]; <=0 disables clipping.')
+    parser.add_argument('--goal_conditioned_action', type=str, default='false',
+                        help='Condition the action head on a goal_gripper_pose token.')
+    parser.add_argument('--freeze_pointworld_backbone', type=str, default='false',
+                        help='Freeze PointWorld backbone and train only action head related modules.')
+    parser.add_argument('--train_scene_loss', type=str, default='true',
+                        help='Keep scene-flow loss in total loss. Set false for action-only training.')
+    parser.add_argument('--goal_loss_weight', type=float, default=1.0,
+                        help='Weight applied to terminal goal-reaching loss.')
+    parser.add_argument('--progress_loss_weight', type=float, default=0.1,
+                        help='Weight applied to progress-towards-goal loss.')
     # normalization
     parser.add_argument('--norm_stats_path', type=str, default='stats/droid', help='Path to folder containing precomputed JSON files with normalization statistics')
     # scene encoder (release: fixed to DINOv3 ViT-L16 multi-layer 2D)
@@ -332,6 +342,21 @@ def parse_args(skip_command_line=False):
         elif args.action_target == 'delta_q':
             if args.action_q_scale <= 0:
                 raise ValueError("--action_q_scale must be positive when --action_target=delta_q")
+
+    if args.goal_conditioned_action and not args.enable_action_head:
+        raise ValueError("--goal_conditioned_action=true requires --enable_action_head=true")
+    if args.freeze_pointworld_backbone and not args.enable_action_head:
+        raise ValueError("--freeze_pointworld_backbone=true requires --enable_action_head=true")
+    if not args.train_scene_loss and not args.enable_action_head:
+        raise ValueError("--train_scene_loss=false requires --enable_action_head=true for action-only training")
+    if args.goal_conditioned_action and args.action_target != 'delta_ee':
+        raise ValueError("Current goal-conditioned action mode supports only --action_target=delta_ee")
+    if args.freeze_pointworld_backbone and args.train_scene_loss:
+        raise ValueError("--freeze_pointworld_backbone=true is incompatible with --train_scene_loss=true")
+    if args.goal_loss_weight < 0:
+        raise ValueError(f"--goal_loss_weight must be >= 0, got {args.goal_loss_weight}")
+    if args.progress_loss_weight < 0:
+        raise ValueError(f"--progress_loss_weight must be >= 0, got {args.progress_loss_weight}")
 
     if args.train_splits is not None:
         train_splits = [split.strip() for split in args.train_splits.split(',') if split.strip()]

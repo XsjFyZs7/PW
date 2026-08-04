@@ -48,13 +48,7 @@ if ! ls -1 "${DINO_HOST_DIR}"/*.pth >/dev/null 2>&1; then
   echo "No .pth files found under DINO_HOST_DIR: ${DINO_HOST_DIR}" >&2
   exit 1
 fi
-POINTWORLD_MODELS_HOST="${POINTWORLD_MODELS_HOST:-${MODELS_PATH}/PointWorld}"
-CACHE_HOST="${CACHE_HOST:-${POINTWORLD_MODELS_HOST}/.cache}"
-TMP_HOST="${TMP_HOST:-${POINTWORLD_MODELS_HOST}/tmp}"
-
-DATASETS_PATH="${DATASETS_PATH:-$(readlink -f /home/datasets 2>/dev/null || echo /home/datasets)}"
-DROID_WDS_HOST="${DROID_WDS_HOST:-${DATASETS_PATH}/droid/wds}"
-BEHAVIOR_WDS_HOST="${BEHAVIOR_WDS_HOST:-${DATASETS_PATH}/behavior/wds}"
+DATASETS_PATH="${DATASETS_PATH:-$(readlink -f /home/wangyuhan/datasets 2>/dev/null || echo /home/wangyuhan/datasets)}"
 
 MPPI_HOST_DIR="${MPPI_HOST_DIR:-$(readlink -f /home/wangyuhan/MPPI 2>/dev/null || echo /home/wangyuhan/MPPI)}"
 if [[ ! -d "${MPPI_HOST_DIR}" ]]; then
@@ -70,8 +64,6 @@ else
   echo "CUROBO_HOST_DIR not found (skip mount): ${CUROBO_HOST_DIR}" >&2
 fi
 
-mkdir -p "${POINTWORLD_MODELS_HOST}" "${CACHE_HOST}" "${TMP_HOST}" "${DROID_WDS_HOST}" "${BEHAVIOR_WDS_HOST}"
-
 CMD=(bash)
 if [[ $# -gt 0 ]]; then
   CMD=("$@")
@@ -85,8 +77,6 @@ docker run -it --rm \
   --mount type=bind,source="${REPO_ROOT}",target="${CONTAINER_REPO}" \
   --mount type=bind,source="${MPPI_HOST_DIR}",target="${MPPI_HOST_DIR}" \
   --mount type=bind,source="${DATASETS_PATH}",target="/home/datasets" \
-  --mount type=bind,source="${CACHE_HOST}",target="/root/.cache" \
-  --mount type=bind,source="${TMP_HOST}",target="/tmp/pointworld" \
   --mount type=bind,source="${MODELS_PATH}",target="/home/models" \
   --mount type=bind,source="${DINO_HOST_DIR}",target="${CONTAINER_REPO}/third_party/dinov3/checkpoints",readonly \
   --workdir "${CONTAINER_REPO}" \

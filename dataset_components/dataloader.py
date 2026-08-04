@@ -30,7 +30,7 @@ from dataset_components.constants import (
 )
 from dataset_components.decoders import decode_data, build_flow_sample
 from dataset_components.pipeline import sample_transform_pipeline
-from dataset_components.robot import canonicalize_gripper_keys_and_flags
+from dataset_components.robot import canonicalize_gripper_keys_and_flags, inject_episode_terminal_goal_pose
 from robot_sampler import RobotSampler as TorchRobotSampler
 from utils import resolve_robot_urdf
 
@@ -182,6 +182,7 @@ def build_dataset(data_dir, domain, mode, args, rank=0, has_bimanual_robot=False
         .map(partial(sample_cameras, min_num_cameras=min_num_cameras, max_num_cameras=max_num_cameras,
                      deterministic=((mode != 'train') or args.deterministic_train), seed=(args.seed + rank)), handler=wds.warn_and_continue)
         .map(canonicalize_gripper_keys_and_flags, handler=None)
+        .map(inject_episode_terminal_goal_pose, handler=None)
     )
 
     # -------------------------------------

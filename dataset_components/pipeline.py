@@ -40,6 +40,7 @@ from dataset_components.constants import (
 )
 from dataset_components.robot import gather_features
 from dataset_components.transforms import (
+    add_goal_from_terminal_pose,
     assert_camera_payload_resolution,
     center_shift,
     chromatic_auto_contrast_transform,
@@ -173,6 +174,7 @@ def sample_transform_pipeline(dataset, data_dir, domain, mode, args, has_bimanua
         'robot_features',
         'joint_positions',
         'gripper_positions',
+        'goal_gripper_pose',
         'gt_scene_flows',
         'scene_context_mask',
         '__key__',
@@ -210,6 +212,7 @@ def sample_transform_pipeline(dataset, data_dir, domain, mode, args, has_bimanua
                     context_horizon=RELEASE_CONTEXT_HORIZON,
                     has_bimanual_robot=has_bimanual_robot,
                     domain=domain), handler=wds.warn_and_continue)
+        .map(add_goal_from_terminal_pose)
         .map(partial(gather, fields=final_fields, domain=domain))
         .map(partial(compute_helper_variables, max_relative_movement=RELEASE_MAX_RELATIVE_MOVEMENT, domain=domain))
         .map(convert_to_tensors)
@@ -336,6 +339,7 @@ def apply_release_pipeline_to_sample(
         'robot_features',
         'joint_positions',
         'gripper_positions',
+        'goal_gripper_pose',
         'gt_scene_flows',
         'scene_context_mask',
         '__key__',
@@ -374,6 +378,7 @@ def apply_release_pipeline_to_sample(
         has_bimanual_robot=has_bimanual_robot,
         domain=domain,
     )
+    sample = add_goal_from_terminal_pose(sample)
     sample = gather(sample, fields=final_fields, domain=domain)
     sample = compute_helper_variables(sample, max_relative_movement=RELEASE_MAX_RELATIVE_MOVEMENT, domain=domain)
     sample = convert_to_tensors(sample)
