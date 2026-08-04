@@ -148,8 +148,12 @@ class Trainer:
         # ----------------------------------------------------------------------------------
         if self.rank == 0:
             total_params = sum(p.numel() for p in self.model.parameters())
+            trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+            frozen_params = total_params - trainable_params
             log_dict = {
                 "model/total_params": total_params,
+                "model/trainable_params": trainable_params,
+                "model/frozen_params": frozen_params,
             }
             for k, v in data_info_dict.items():
                 log_dict[f'model/{k}'] = v
@@ -381,8 +385,11 @@ class Trainer:
             
             # Iterate through one epoch using the shared train_iter
             for train_batch_idx in range(len(self.train_dataloader)):
-                # Get next batch from shared iterator
-                train_batch = next(self.train_iter)
+                try:
+                    train_batch = next(self.train_iter)
+                except StopIteration:
+                    self.train_iter = iter(self.train_dataloader)
+                    break
                 log_dict = dict()
 
                 # Calculate adjusted batch count for frequency checks (equivalent to elapsed time)
@@ -475,6 +482,8 @@ class Trainer:
                     check_model_parameters_for_nan(self.model, f"after backward pass (epoch {self.epoch_count:.3f}, batch {train_batch_idx})")
 
                     log_dict['grad_norm'] = float(grad_norm)
+                    if self.optimizer.param_groups:
+                        log_dict['lr'] = float(self.optimizer.param_groups[0]['lr'])
 
                     scaler.step(self.optimizer)
                     scaler.update()
@@ -645,6 +654,8 @@ class Trainer:
         """Create a single AdamW optimizer over all trainable parameters."""
         model = self.model.module if self.args.distributed else self.model
         params = [p for p in model.parameters() if p.requires_grad]
+        if not params:
+            raise ValueError("No trainable parameters found when creating optimizer")
         self.optimizer = torch.optim.AdamW(
             params,
             lr=self.args.base_lr,
@@ -653,4 +664,4 @@ class Trainer:
         if self.rank == 0:
             total_count = sum(p.numel() for p in params)
             _print("\nOptimizer parameters:")
-            _print(f"  Total: {total_count:,} elements\n")
+            _print(f"  Total trainable: {total_count:,} elements\n")

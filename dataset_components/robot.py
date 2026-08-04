@@ -331,6 +331,37 @@ def canonicalize_gripper_keys_and_flags(sample: dict) -> dict:
     return sample
 
 
+def inject_episode_terminal_goal_pose(sample: dict) -> dict:
+    """Normalize an explicitly provided trajectory-terminal goal pose."""
+    explicit_goal_keys = (
+        'episode_terminal_right_gripper_pose',
+        'terminal_right_gripper_pose',
+        'goal_gripper_pose',
+        '__episode_terminal_right_gripper_pose__',
+        '__goal_gripper_pose__',
+    )
+    goal_pose = None
+    for key in explicit_goal_keys:
+        if key in sample:
+            goal_pose = sample[key]
+            break
+    if goal_pose is None:
+        raise KeyError(
+            "Missing explicit episode-level terminal pose. Expected one of: "
+            f"{explicit_goal_keys}"
+        )
+    goal_pose = np.asarray(goal_pose, dtype=np.float32)
+    if goal_pose.shape == (7,):
+        sample['episode_terminal_right_gripper_pose'] = goal_pose.copy()
+        return sample
+    if goal_pose.ndim == 2 and goal_pose.shape[-1] == 7:
+        sample['episode_terminal_right_gripper_pose'] = goal_pose[-1].copy()
+        return sample
+    raise ValueError(
+        f"episode terminal pose must have shape (7,) or (T, 7), got {tuple(goal_pose.shape)}"
+    )
+
+
 def _get_robot_flows_behavior(sample, robot_sampler: TorchRobotSampler, max_robot_points: int,
                              gripper_filter: str = 'both', seed: int | None = None):
     """
@@ -440,6 +471,7 @@ __all__ = [
     "_get_robot_flows",
     "_remove_filtered_gripper_data",
     "canonicalize_gripper_keys_and_flags",
+    "inject_episode_terminal_goal_pose",
     "_get_robot_flows_behavior",
     "_get_robot_flows_droid",
 ]

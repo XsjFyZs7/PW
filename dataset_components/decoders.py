@@ -364,14 +364,23 @@ def decode_data(sample, domain):
             except (TypeError, ValueError):
                 decoded_sample[k] = v
 
-    # For droid domain, convert gripper pose from wrist to TCP by applying a fixed wrist→TCP transform.
-    # Leave renaming/flags/shape normalization to canonicalize_gripper_keys_and_flags.
+    # For droid domain, convert wrist-frame poses to TCP-frame poses.
+    # This applies both to per-step gripper_pose and explicit trajectory-goal pose keys.
     if 'droid' in domain:
-        if 'gripper_pose' in decoded_sample:
-            wrist2world = transform_utils.convert_pose_quat2mat(decoded_sample['gripper_pose'])  # (T,4,4) or (4,4)
-            tcp2wrist = np.linalg.inv(DROID_WRIST2TCP)
-            tcp2world = wrist2world @ tcp2wrist
-            decoded_sample['gripper_pose'] = transform_utils.convert_pose_mat2quat(tcp2world)
+        tcp2wrist = np.linalg.inv(DROID_WRIST2TCP)
+        droid_tcp_pose_keys = (
+            'gripper_pose',
+            'episode_terminal_right_gripper_pose',
+            'terminal_right_gripper_pose',
+            'goal_gripper_pose',
+            '__episode_terminal_right_gripper_pose__',
+            '__goal_gripper_pose__',
+        )
+        for pose_key in droid_tcp_pose_keys:
+            if pose_key in decoded_sample:
+                wrist2world = transform_utils.convert_pose_quat2mat(decoded_sample[pose_key])  # (T,4,4) or (4,4)
+                tcp2world = wrist2world @ tcp2wrist
+                decoded_sample[pose_key] = transform_utils.convert_pose_mat2quat(tcp2world)
 
     # For behavior domain, convert gripper pose from OpenGL to OpenCV coordinate frame
     elif 'behavior' in domain:

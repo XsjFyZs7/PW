@@ -208,8 +208,7 @@ class FlowMatchingActionHead(nn.Module):
         )
         return F.mse_loss(pred_velocity.float(), target_velocity.float())
 
-    @torch.no_grad()
-    def sample(
+    def _sample_impl(
         self,
         condition_tokens: torch.Tensor,
         condition_mask: torch.Tensor | None = None,
@@ -235,6 +234,21 @@ class FlowMatchingActionHead(nn.Module):
             velocity = self._predict_velocity(condition_tokens, condition_mask, actions, timesteps)
             actions = actions + dt * velocity
         return actions
+
+    def sample_with_grad(
+        self,
+        condition_tokens: torch.Tensor,
+        condition_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._sample_impl(condition_tokens, condition_mask)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        condition_tokens: torch.Tensor,
+        condition_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self._sample_impl(condition_tokens, condition_mask)
 
 
 def _normalize_quat(quat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:

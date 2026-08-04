@@ -87,6 +87,17 @@ def custom_collate_fn(batch, args):
                     return prefix, suffix
         return None, None
 
+    def _normalize_goal_gripper_pose(value):
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"goal_gripper_pose must be torch.Tensor, got {type(value)}")
+        if value.shape == (7,):
+            return value
+        if value.shape == (1, 7):
+            return value.squeeze(0)
+        raise ValueError(
+            f"goal_gripper_pose must have shape (7,) or (1, 7) before collate, got {tuple(value.shape)}"
+        )
+
     # 1) Find max number of scene/robot points across the batch
     N_scene_list = []
     N_robot_list = []
@@ -175,8 +186,10 @@ def custom_collate_fn(batch, args):
                 continue
             if k not in buffer_dict:
                 continue
+            if k == 'goal_gripper_pose':
+                buffer_dict[k].append(_normalize_goal_gripper_pose(v))
             # If it's a per-scene-point field (T, N_scene, ...), pad to max_N_scene
-            if is_per_point_field(v, N_scene) and 'scene' in k:
+            elif is_per_point_field(v, N_scene) and 'scene' in k:
                 buffer_dict[k].append(pad_time_n(v, max_N_scene))
             # If it's a per-robot-point field (T, N_robot, ...), pad to max_N_robot
             elif is_per_point_field(v, N_robot) and 'robot' in k:
