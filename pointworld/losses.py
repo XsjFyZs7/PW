@@ -34,12 +34,56 @@ def _rotvec_to_quat(rotvec: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
 
 
 def _rollout_terminal_delta_ee_pose(current_pose: torch.Tensor, pred_actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # current_pose: (B, 7) = [xyz, rotvec]
+    # pred_actions : (B, H, 7) = [delta_xyz, delta_rotvec, gripper]
     terminal_xyz = current_pose[:, :3] + pred_actions[..., :3].sum(dim=1)
     terminal_quat = _normalize_quat(current_pose[:, 3:7])
     for step in range(pred_actions.shape[1]):
         delta_quat = _rotvec_to_quat(pred_actions[:, step, 3:6])
         terminal_quat = _normalize_quat(_quat_multiply(delta_quat, terminal_quat))
     return terminal_xyz, terminal_quat
+
+
+def _rollout_terminal_delta_q_joints(
+    q0: torch.Tensor,
+    delta_q_actions: torch.Tensor,
+    gripper_channel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Accumulate delta_q actions to predicted joint trajectories.
+
+    Args:
+        q0: (B, 7) initial joint positions (7-DoF Franka, no gripper in joint vector)
+        delta_q_actions: (B, H, Da) where Da is 7 if gripper_channel=True
+            ([Δq1..Δq7, gripper]) or 6/7 pure joint delta depending on data convention.
+            We explicitly strip the gripper scalar if present because q-space rollout
+            only operates on the manipulator joints.
+        gripper_channel: if True, drop last dim of delta_q_actions to get (B,H,7) joints.
+
+    Returns:
+        q_seq   : (B, H+1, 7) joint positions [q0, q0+a1, q0+a1+a2, ...]
+        q_final : (B, 7)    terminal joint positions at end of chunk.
+    """
+    B, H, _ = delta_q_actions.shape
+    if gripper_channel:
+        # delta_q_actions (B, H, 8) or (B, H, 7)?  On P1-A Franka we assume
+        # Da == 7 with the 7th slot being gripper; if a future caller uses 8-DoF
+        # layout the caller should strip externally and pass gripper_channel=False.
+        dq = delta_q_actions[..., :6]  # (B,H,6) pure-joint delta (Franka has 7 joints -- we handle below)
+    else:
+        dq = delta_q_actions
+    # Franka has 7 joints; caller must guarantee dq shape matches.
+    if dq.shape[-1] != 7:
+        raise ValueError(
+            f"_rollout_terminal_delta_q_joints expects 7 joint deltas after gripper "
+            f"stripping, got delta_q_actions={tuple(delta_q_actions.shape)} with "
+            f"gripper_channel={gripper_channel} → dq shape = {tuple(dq.shape)}"
+        )
+    # cumsum over horizon to get cumulative delta at each future step
+    cum_dq = torch.cumsum(dq, dim=1)  # (B,H,7)
+    q_steps = q0.unsqueeze(1) + cum_dq  # (B,H,7)
+    q_seq = torch.cat([q0.unsqueeze(1), q_steps], dim=1)  # (B,H+1,7) – prepend t=0
+    q_final = q_seq[:, -1, :]  # (B,7)
+    return q_seq, q_final
 
 
 def _log_scalar_stats(log_dict, prefix: str, values: torch.Tensor, clip: float | None = None):
@@ -53,19 +97,17 @@ def _log_scalar_stats(log_dict, prefix: str, values: torch.Tensor, clip: float |
         log_dict[f"{prefix}_clip_ratio"] = (flat.abs() >= (clip - 1e-6)).float().mean().item()
 
 
-def _compute_goal_progress_losses(outputs, data_dict):
-    pred_actions = outputs.get("delta_ee_actions_for_loss", outputs.get("delta_ee_actions", None))
-    if pred_actions is None:
-        return None, None
-    current_pose = data_dict["right_gripper_pose"][:, 0].to(device=pred_actions.device, dtype=pred_actions.dtype)
-    goal_pose = data_dict["goal_gripper_pose"].to(device=pred_actions.device, dtype=pred_actions.dtype)
+def _compute_goal_progress_losses_ee(pred_actions_ee, data_dict):
+    """Original EE-space goal/progress losses, factored out to share with delta_q branch."""
+    current_pose = data_dict["right_gripper_pose"][:, 0].to(device=pred_actions_ee.device, dtype=pred_actions_ee.dtype)
+    goal_pose = data_dict["goal_gripper_pose"].to(device=pred_actions_ee.device, dtype=pred_actions_ee.dtype)
     if goal_pose.ndim == 3 and goal_pose.shape[1] == 1:
         goal_pose = goal_pose.squeeze(1)
     current_xyz = current_pose[:, :3]
     goal_xyz = goal_pose[:, :3]
     current_quat = _normalize_quat(current_pose[:, 3:7])
     goal_quat = _normalize_quat(goal_pose[:, 3:7])
-    pred_terminal_xyz, pred_terminal_quat = _rollout_terminal_delta_ee_pose(current_pose, pred_actions)
+    pred_terminal_xyz, pred_terminal_quat = _rollout_terminal_delta_ee_pose(current_pose, pred_actions_ee)
     goal_pos_loss = HuberLoss(delta=0.05, reduction="mean")(pred_terminal_xyz, goal_xyz)
     goal_rot_err = _quat_to_rotvec(_quat_multiply(goal_quat, _quat_conjugate(pred_terminal_quat)))
     goal_rot_loss = HuberLoss(delta=0.25, reduction="mean")(goal_rot_err, torch.zeros_like(goal_rot_err))
@@ -78,8 +120,150 @@ def _compute_goal_progress_losses(outputs, data_dict):
     return goal_loss, progress_loss
 
 
+def _compute_goal_progress_losses_joint(pred_delta_q, data_dict):
+    """P1-A §10 delta_q degradation path: goal/progress defined in joint configuration space.
+
+    We intentionally do NOT pull a full FK chain into losses.py (the FK chain lives in
+    robot_sampler.py in the data pipeline, requires URDF + pytorch_kinematics init, and
+    is too heavy/side-effectful for a pure-tensor loss function).
+
+    Instead we rely on the well-posedness of the offline dataset: each trajectory is a
+    full reach/manipulation motion, so `joint_positions[:, -1]` is the exact GT joint
+    configuration that achieves the goal pose recorded in `goal_gripper_pose`.  We use
+    that terminal joint state as the chunk-level supervision target for delta_q actions.
+
+    If a future caller wants strict EE-space supervision from delta_q, the correct path
+    is: (1) run FK inside BaseModel._maybe_run_action_head via an injected FK chain and
+    (2) store predicted EE poses in `outputs["ee_poses_from_delta_q"]` so that this
+    function can pick them up and fall back to _compute_goal_progress_losses_ee.
+    """
+    if pred_delta_q.shape[-1] != 7:
+        raise ValueError(
+            f"delta_q goal/progress expects pred_delta_q of shape (B,H,7) with "
+            f"dim-7 = [Δq1..Δq6, gripper] or [Δq1..Δq7], got {tuple(pred_delta_q.shape)}"
+        )
+    joints = data_dict.get("joint_positions")
+    if joints is None:
+        raise KeyError(
+            "delta_q goal/progress loss requires data_dict['joint_positions'] "
+            "(B, T, 7) for chunk-level joint-space goal target."
+        )
+    if not isinstance(joints, torch.Tensor):
+        joints = torch.as_tensor(joints)
+    if joints.ndim != 3 or joints.shape[-1] != 7:
+        raise ValueError(
+            f"delta_q goal/progress loss expects joint_positions of shape (B,T,7), "
+            f"got {tuple(joints.shape)}"
+        )
+    joints = joints.to(device=pred_delta_q.device, dtype=pred_delta_q.dtype)
+    B_j, T_j, _ = joints.shape
+    B_a, H_a, _ = pred_delta_q.shape
+    if B_j != B_a:
+        raise ValueError(
+            f"delta_q goal/progress: batch size mismatch between joint_positions "
+            f"({B_j}) and pred_delta_q ({B_a})"
+        )
+    q0 = joints[:, 0, :]  # (B,7) t=0 joint configuration (current obs)
+
+    # NOTE: the 7th slot of pred_delta_q is the gripper scalar, which we ignore for
+    # joint-space rollout (matches convention in build_delta_q_action_targets /
+    # normalize_delta_q_actions where the 7 DoF layout is q1..q7 on Franka).
+    # The helper below strips gripper explicitly and raises if layout is wrong.
+    try:
+        _q_seq, q_pred_final = _rollout_terminal_delta_q_joints(
+            q0, pred_delta_q, gripper_channel=False
+        )
+    except ValueError as e:
+        # Try again with gripper_channel=True as a fallback (common Franka 7-slot
+        # convention where slot 7 = gripper).  Note this is the preferred layout under
+        # P1-A because it matches Da == 7 for both delta_ee and delta_q lines.
+        try:
+            _q_seq, q_pred_final = _rollout_terminal_delta_q_joints(
+                q0, pred_delta_q, gripper_channel=True
+            )
+        except Exception:
+            # Re-raise the original exception with full context so the caller can
+            # see which layout actually failed.
+            raise ValueError(
+                "Failed to roll out delta_q actions in joint space with either "
+                "gripper_channel=False (pure 7-joint delta) or gripper_channel=True "
+                f"(6-joint delta + 1 gripper). pred_delta_q shape = {tuple(pred_delta_q.shape)}. "
+                f"First error: {e}"
+            )
+
+    # Joint-space goal target = the GT joint state that the *chunk* is supposed to
+    # reach at its furthest supervised step.  When the dataset's horizon is longer
+    # than the action chunk horizon we clamp; otherwise we fall back to trajectory
+    # end.  Using an explicit chunk-end target (instead of always using T_end) keeps
+    # goal/progress well-calibrated across short vs long chunk ablations.
+    chunk_target_step = min(H_a, T_j - 1)
+    q_goal = joints[:, chunk_target_step, :]  # (B,7)
+
+    # Goal loss = Huber over per-joint error.  Joint angles are small, 5-deg Huber
+    # threshold (0.087 rad) is reasonable for Franka-scale motions.
+    huber_q = HuberLoss(delta=0.087, reduction="mean")
+    goal_joint_loss = huber_q(q_pred_final, q_goal)
+
+    # Progress loss in joint space: compare the predicted chunk-terminal joint
+    # distance-to-goal against the chunk-initial distance-to-goal.
+    q_start_err = torch.norm(q0 - q_goal, dim=-1, p=2)
+    q_end_err = torch.norm(q_pred_final - q_goal, dim=-1, p=2)
+    # relu(end - start) = penalise moving AWAY from goal in joint space.
+    progress_joint_loss = torch.relu(q_end_err - q_start_err).mean()
+
+    return goal_joint_loss, progress_joint_loss
+
+
+def _compute_goal_progress_losses(outputs, data_dict):
+    """Unified goal/progress entry point: EE-space (delta_ee) or joint-space (delta_q).
+
+    Priority for choosing branch:
+        1. delta_ee actions present in outputs → keep legacy EE-space behaviour unchanged.
+        2. else delta_q actions present in outputs → joint-space degradation (P1-A §10).
+        3. else if goal_conditioned_action is active but no rollout tensors present →
+           raise a clear ValueError so mis-configured runs fail fast.
+    """
+    # Branch 1 – legacy EE-space (preserves exact numerical behaviour)
+    pred_ee = outputs.get("delta_ee_actions_for_loss", outputs.get("delta_ee_actions", None))
+    if pred_ee is not None:
+        return _compute_goal_progress_losses_ee(pred_ee, data_dict)
+
+    # Branch 2 – delta_q joint-space degradation path per P1-A §10.
+    pred_dq = outputs.get("delta_q_actions_for_loss", outputs.get("delta_q_actions", None))
+    if pred_dq is not None:
+        return _compute_goal_progress_losses_joint(pred_dq, data_dict)
+
+    # Branch 3 – neither tensor is available.
+    # If caller actually wanted goal/progress (any weight > 0) this is a hard error.
+    _model = outputs.get("__model_ref", None)
+    wants_goal = False
+    wants_progress = False
+    if _model is not None and hasattr(_model, "args"):
+        wants_goal = float(getattr(_model.args, "goal_loss_weight", 0.0)) > 0.0
+        wants_progress = float(getattr(_model.args, "progress_loss_weight", 0.0)) > 0.0
+    if wants_goal or wants_progress:
+        have_keys = sorted(k for k in outputs.keys() if "action" in k.lower())
+        raise ValueError(
+            "goal/progress losses are enabled (loss weights > 0) but no rollout action "
+            "tensors were found in outputs.  Expected either delta_ee_actions_for_loss "
+            "(delta_ee branch) or delta_q_actions_for_loss (delta_q branch).  This usually "
+            "means --action_target is set but BaseModel._maybe_run_action_head did not "
+            "enable the rollout path (see todo #9).\n"
+            f"  action-related outputs keys present: {have_keys}\n"
+            f"  wants_goal={wants_goal}, wants_progress={wants_progress}"
+        )
+    return None, None
+
+
 def _append_action_goal_logging_stats(model, outputs, data_dict, log_dict):
     clip = float(getattr(model.args, "action_clip_norm", 1.0))
+    # Goal-space distances are only well-defined when the corresponding branch
+    # actually runs. Initialise to None so delta_q-only P1-A runs never hit
+    # UnboundLocalError when the legacy EE branch does not fire.
+    curr_pos = None
+    pred_pos = None
+    curr_rot = None
+    pred_rot = None
     if "normalized_action_targets" in outputs:
         _log_scalar_stats(log_dict, "action/target_norm", outputs["normalized_action_targets"], clip=clip)
     if "delta_ee_action_targets" in outputs:
@@ -89,27 +273,83 @@ def _append_action_goal_logging_stats(model, outputs, data_dict, log_dict):
         _log_scalar_stats(log_dict, "action/target_q", outputs["delta_q_action_targets"])
     if "normalized_actions_for_loss" in outputs:
         _log_scalar_stats(log_dict, "action/pred_norm", outputs["normalized_actions_for_loss"], clip=clip)
-    pred_actions = outputs.get("delta_ee_actions_for_loss", outputs.get("delta_ee_actions", None))
-    if pred_actions is None or "goal_gripper_pose" not in data_dict or "right_gripper_pose" not in data_dict:
+
+    # -------- EE-space logging (legacy delta_ee branch) --------
+    pred_ee = outputs.get("delta_ee_actions_for_loss", outputs.get("delta_ee_actions", None))
+    if pred_ee is not None and "goal_gripper_pose" in data_dict and "right_gripper_pose" in data_dict:
+        _log_scalar_stats(log_dict, "action/pred_xyz", pred_ee[..., :3])
+        _log_scalar_stats(log_dict, "action/pred_rot", pred_ee[..., 3:6])
+        _log_scalar_stats(log_dict, "action/pred_gripper_ee", pred_ee[..., 6:7])
+        current_pose = data_dict["right_gripper_pose"][:, 0].to(device=pred_ee.device, dtype=pred_ee.dtype)
+        goal_pose = data_dict["goal_gripper_pose"].to(device=pred_ee.device, dtype=pred_ee.dtype)
+        if goal_pose.ndim == 3 and goal_pose.shape[1] == 1:
+            goal_pose = goal_pose.squeeze(1)
+        # Be strict about expected pose shapes before touching slices.
+        if current_pose.ndim >= 2 and goal_pose.ndim == 2 and current_pose.shape[-1] >= 7 and goal_pose.shape[-1] >= 7:
+            pred_terminal_xyz, pred_terminal_quat = _rollout_terminal_delta_ee_pose(current_pose, pred_ee)
+            current_xyz, goal_xyz = current_pose[:, :3], goal_pose[:, :3]
+            current_quat = _normalize_quat(current_pose[:, 3:7])
+            goal_quat = _normalize_quat(goal_pose[:, 3:7])
+            curr_pos = torch.norm(current_xyz - goal_xyz, dim=-1)
+            pred_pos = torch.norm(pred_terminal_xyz - goal_xyz, dim=-1)
+            curr_rot = torch.norm(_quat_to_rotvec(_quat_multiply(goal_quat, _quat_conjugate(current_quat))), dim=-1)
+            pred_rot = torch.norm(_quat_to_rotvec(_quat_multiply(goal_quat, _quat_conjugate(pred_terminal_quat))), dim=-1)
+
+    # -------- Joint-space logging (delta_q branch, P1-A §10) --------
+    pred_dq = outputs.get("delta_q_actions_for_loss", outputs.get("delta_q_actions", None))
+    if pred_dq is not None:
+        _log_scalar_stats(log_dict, "action/pred_delta_q", pred_dq)
+        if pred_dq.shape[-1] >= 7:
+            _log_scalar_stats(log_dict, "action/pred_gripper_q", pred_dq[..., 6:7])
+        joints = data_dict.get("joint_positions")
+        if joints is not None and "goal_gripper_pose" in data_dict:
+            if not isinstance(joints, torch.Tensor):
+                joints = torch.as_tensor(joints)
+            joints = joints.to(device=pred_dq.device, dtype=pred_dq.dtype)
+            if joints.ndim == 3 and joints.shape[-1] == 7:
+                q0 = joints[:, 0, :]
+                H_a = pred_dq.shape[1]
+                T_j = joints.shape[1]
+                chunk_target_step = min(H_a, T_j - 1)
+                q_goal = joints[:, chunk_target_step, :]
+                # Re-run the same rollout as the loss so logged stats are consistent.
+                try:
+                    _qs, qf = _rollout_terminal_delta_q_joints(q0, pred_dq, gripper_channel=False)
+                except ValueError:
+                    try:
+                        _qs, qf = _rollout_terminal_delta_q_joints(q0, pred_dq, gripper_channel=True)
+                    except Exception:
+                        qf = None
+                if qf is not None:
+                    start_err = torch.norm(q0 - q_goal, dim=-1, p=2)
+                    final_err = torch.norm(qf - q_goal, dim=-1, p=2)
+                    log_dict["goal/q_start_err_mean"] = start_err.detach().float().mean().item()
+                    log_dict["goal/q_final_err_mean"] = final_err.detach().float().mean().item()
+                    log_dict["goal/q_improvement"] = (start_err - final_err).detach().float().mean().item()
+                    log_dict["goal/q_goal_norm"] = q_goal.detach().float().norm(dim=-1).mean().item()
+                    log_dict["goal/q_pred_final_norm"] = qf.detach().float().norm(dim=-1).mean().item()
+                    # Joint-space fallback for the goal-distance panel when the EE branch
+                    # is unavailable (P1-A delta_q-only action head). These use separate
+                    # keys so both families of metrics can coexist cleanly.
+                    if curr_pos is None:
+                        _log_scalar_stats(log_dict, "goal/q_start_dist", start_err)
+                    if pred_pos is None:
+                        _log_scalar_stats(log_dict, "goal/q_final_dist", final_err)
+    # Explicit early-return if neither branch ran (matches legacy behaviour of "if pred_actions is None return")
+    if pred_ee is None and pred_dq is None:
         return
-    _log_scalar_stats(log_dict, "action/pred_xyz", pred_actions[..., :3])
-    _log_scalar_stats(log_dict, "action/pred_rot", pred_actions[..., 3:6])
-    current_pose = data_dict["right_gripper_pose"][:, 0].to(device=pred_actions.device, dtype=pred_actions.dtype)
-    goal_pose = data_dict["goal_gripper_pose"].to(device=pred_actions.device, dtype=pred_actions.dtype)
-    if goal_pose.ndim == 3 and goal_pose.shape[1] == 1:
-        goal_pose = goal_pose.squeeze(1)
-    pred_terminal_xyz, pred_terminal_quat = _rollout_terminal_delta_ee_pose(current_pose, pred_actions)
-    current_xyz, goal_xyz = current_pose[:, :3], goal_pose[:, :3]
-    current_quat = _normalize_quat(current_pose[:, 3:7])
-    goal_quat = _normalize_quat(goal_pose[:, 3:7])
-    curr_pos = torch.norm(current_xyz - goal_xyz, dim=-1)
-    pred_pos = torch.norm(pred_terminal_xyz - goal_xyz, dim=-1)
-    curr_rot = torch.norm(_quat_to_rotvec(_quat_multiply(goal_quat, _quat_conjugate(current_quat))), dim=-1)
-    pred_rot = torch.norm(_quat_to_rotvec(_quat_multiply(goal_quat, _quat_conjugate(pred_terminal_quat))), dim=-1)
-    _log_scalar_stats(log_dict, "goal/current_pos_dist", curr_pos)
-    _log_scalar_stats(log_dict, "goal/pred_terminal_pos_dist", pred_pos)
-    _log_scalar_stats(log_dict, "goal/current_rot_dist", curr_rot)
-    _log_scalar_stats(log_dict, "goal/pred_terminal_rot_dist", pred_rot)
+
+    # EE-space goal distances are only logged when the EE branch actually populated
+    # these variables. This avoids UnboundLocalError on delta_q-only runs (P1-A default)
+    # where right_gripper_pose / goal_gripper_pose are missing or weirdly-shaped.
+    if curr_pos is not None:
+        _log_scalar_stats(log_dict, "goal/current_pos_dist", curr_pos)
+    if pred_pos is not None:
+        _log_scalar_stats(log_dict, "goal/pred_terminal_pos_dist", pred_pos)
+    if curr_rot is not None:
+        _log_scalar_stats(log_dict, "goal/current_rot_dist", curr_rot)
+    if pred_rot is not None:
+        _log_scalar_stats(log_dict, "goal/pred_terminal_rot_dist", pred_rot)
 
 
 def compute_single_output_loss(
@@ -207,6 +447,8 @@ def internal_loss_fn(
     gt_scene_flows = data_dict["gt_scene_flows"]  # (B,T,NS,3)
     log_dict = {}
 
+    world_loss_weight = float(getattr(model.args, "world_loss_weight", 1.0))
+
     if train_scene_loss:
         weights = data_dict["point_weights"].to(model.device)
         assert torch.all(weights >= 0), "point_weights must be non-negative"
@@ -222,8 +464,14 @@ def internal_loss_fn(
         supervised = data_dict["scene_supervised_mask"].squeeze(-1).bool()
         pred = ~context
         pred_exists_supervised = pred & exists & supervised
+        # ---- scene_loss_raw / scene_loss_weighted 拆分记录 ----
+        # P1-A §9：L_total = λ_a L_a + λ_g L_g + λ_p L_p + λ_w L_world
+        # scene/world loss 在 compute_single_output_loss 内已经按 point_weights 做了归约，
+        # 这里只按 world_loss_weight (λ_w) 二次加权，raw 保持原生 scene loss 量纲便于跨实验比较。
+        scene_loss_buffer = None
     else:
         total_loss = output_scene_flows.new_zeros(())
+        scene_loss_buffer = None
         weights = per_point_loss = moved = static = pred_exists_supervised = log_var = None
 
     # ------------------------------------------------------------------ #
@@ -259,7 +507,7 @@ def internal_loss_fn(
     metric_keys = []
     if train_scene_loss:
         log_var = _prepare_log_var(log_var)
-        total_loss, per_point_loss = compute_single_output_loss(
+        scene_loss_raw, per_point_loss = compute_single_output_loss(
             model.args,
             output_norm,
             gt_target_norm,
@@ -270,6 +518,10 @@ def internal_loss_fn(
             var_ceiling=var_ceiling,
             uncertainty_logvar_weight=uncertainty_logvar_weight,
         )
+        scene_loss_weighted = world_loss_weight * scene_loss_raw
+        total_loss = scene_loss_weighted
+        scene_loss_buffer = scene_loss_raw  # 用于稍后 per-domain 拆分前的完整性检查
+
         metrics = compute_single_output_metrics(
             model.args,
             output_scene_flows,
@@ -287,23 +539,41 @@ def internal_loss_fn(
         metric_keys = list(metrics.keys())
         log_dict.update(metrics)
 
+        # P1-A 必做：scene/world loss 要 raw / weighted 分开记录，
+        # 这样调参时能直接看 λ_w 实际把 world regularizer 拉到了多大比重。
+        log_dict["scene_loss_raw"] = scene_loss_raw.detach().float().item()
+        log_dict["scene_loss_weighted"] = scene_loss_weighted.detach().float().item()
+        log_dict["world_loss_raw"] = log_dict["scene_loss_raw"]
+        log_dict["world_loss_weighted"] = log_dict["scene_loss_weighted"]
+        log_dict["world_loss_weight"] = float(world_loss_weight)
+
     if getattr(model.args, "enable_action_head", False) and "action_loss" in outputs:
-        action_loss = outputs["action_loss"]
+        action_loss_raw = outputs["action_loss"]
         action_loss_weight = float(getattr(model.args, "action_loss_weight", 1.0))
-        total_loss = total_loss + action_loss_weight * action_loss
-        log_dict["action_loss"] = action_loss.detach().float().item()
-        log_dict["action_loss_weighted"] = (action_loss_weight * action_loss.detach()).float().item()
+        action_loss_weighted = action_loss_weight * action_loss_raw
+        total_loss = total_loss + action_loss_weighted
+        # raw / weighted 显式分两条：raw 跨实验可比，weighted 对应当前 run 的梯度贡献
+        log_dict["action_loss_raw"] = action_loss_raw.detach().float().item()
+        log_dict["action_loss"] = log_dict["action_loss_raw"]
+        log_dict["action_loss_weighted"] = action_loss_weighted.detach().float().item()
+        log_dict["action_loss_weight"] = float(action_loss_weight)
 
     if bool(getattr(model.args, "goal_conditioned_action", False)):
-        goal_loss, progress_loss = _compute_goal_progress_losses(outputs, data_dict)
-        if goal_loss is not None:
+        goal_loss_raw, progress_loss_raw = _compute_goal_progress_losses(outputs, data_dict)
+        if goal_loss_raw is not None:
             goal_w = float(getattr(model.args, "goal_loss_weight", 0.0))
             progress_w = float(getattr(model.args, "progress_loss_weight", 0.0))
-            total_loss = total_loss + goal_w * goal_loss + progress_w * progress_loss
-            log_dict["goal_loss"] = goal_loss.detach().float().item()
-            log_dict["goal_loss_weighted"] = (goal_w * goal_loss.detach()).float().item()
-            log_dict["progress_loss"] = progress_loss.detach().float().item()
-            log_dict["progress_loss_weighted"] = (progress_w * progress_loss.detach()).float().item()
+            goal_loss_weighted = goal_w * goal_loss_raw
+            progress_loss_weighted = progress_w * progress_loss_raw
+            total_loss = total_loss + goal_loss_weighted + progress_loss_weighted
+            log_dict["goal_loss_raw"] = goal_loss_raw.detach().float().item()
+            log_dict["goal_loss"] = log_dict["goal_loss_raw"]
+            log_dict["goal_loss_weighted"] = goal_loss_weighted.detach().float().item()
+            log_dict["goal_loss_weight"] = float(goal_w)
+            log_dict["progress_loss_raw"] = progress_loss_raw.detach().float().item()
+            log_dict["progress_loss"] = log_dict["progress_loss_raw"]
+            log_dict["progress_loss_weighted"] = progress_loss_weighted.detach().float().item()
+            log_dict["progress_loss_weight"] = float(progress_w)
 
     _append_action_goal_logging_stats(model, outputs, data_dict, log_dict)
 

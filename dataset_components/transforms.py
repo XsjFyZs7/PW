@@ -528,7 +528,43 @@ def random_scale_transform(
     # --- gripper pose ---
     for key in sample.keys():
         if key.endswith('gripper_pose'):
-            sample[key][:, :3] *= s
+            arr = sample[key]
+            # Accept:
+            #   1D: (7,) or (D,) -> single pose (test shard sometimes stores 1D)
+            #   2D: (T, D)        -> per-timestep pose
+            #   3D: (B, T, D)     -> batched pose, rare during webdataset transforms
+            if not isinstance(arr, np.ndarray):
+                try:
+                    arr = np.asarray(arr)
+                    sample[key] = arr
+                except Exception:
+                    _WARNED_SCALE_POSE = set()
+                    if key not in _WARNED_SCALE_POSE:
+                        _WARNED_SCALE_POSE.add(key)
+                        warnings.warn(
+                            f"[random_scale_transform] gripper_pose key={key} is not an "
+                            "array and cannot be converted; skipping gripper_pose scaling."
+                        )
+                    continue
+            if arr.ndim == 1 and arr.size >= 3:
+                arr = arr.copy() if not arr.flags.writeable else arr
+                arr[:3] *= s
+                sample[key] = arr
+            elif arr.ndim >= 2 and arr.shape[-1] >= 3:
+                # (T, D) or (B, T, D): last dim stores [xyz, quat/...]
+                arr = arr.copy() if not arr.flags.writeable else arr
+                arr[..., :3] *= s
+                sample[key] = arr
+            else:
+                _WARNED_SCALE_POSE = set()
+                if key not in _WARNED_SCALE_POSE:
+                    _WARNED_SCALE_POSE.add(key)
+                    warnings.warn(
+                        f"[random_scale_transform] gripper_pose key={key} has unexpected "
+                        f"shape={getattr(arr, 'shape', None)}. Skipping scaling for this "
+                        "sample; if this happens often, check how the WDS shard encodes "
+                        "gripper_pose (expected [..., 3+] or 1D with size>=3)."
+                    )
 
     # TRANSFORM EXTRINSICS: When we scale world coordinates by factor s (P_world_new = s * P_world),
     # the world transformation matrix is T = [[s*I, 0], [0, 1]]
@@ -539,14 +575,38 @@ def random_scale_transform(
     inv_s = 1.0 / s  # Inverse scaling factor (scalar)
     for key in sample.keys():
         if key.endswith('_extrinsic'):
-            extrinsic = sample[key]  # Should be (4, 4) transformation matrix
+            extrinsic = sample[key]
+            # Be robust: convert to ndarray in case this shard stores list / tuple.
+            if not isinstance(extrinsic, np.ndarray):
+                try:
+                    extrinsic = np.asarray(extrinsic)
+                    sample[key] = extrinsic
+                except Exception:
+                    warnings.warn(
+                        f"[random_scale_transform] {key} cannot be cast to array; "
+                        "skipping extrinsic scaling for this sample."
+                    )
+                    continue
             if extrinsic.ndim == 2 and extrinsic.shape == (4, 4):
-                # Scale only the rotation part by inverse scaling factor
+                # Single camera: (4, 4) transformation matrix
+                if not extrinsic.flags.writeable:
+                    extrinsic = extrinsic.copy()
+                    sample[key] = extrinsic
                 extrinsic[:3, :3] *= inv_s
                 # Translation part remains unchanged
-            elif extrinsic.ndim == 3:  # Multiple cameras: (num_cams, 4, 4)
-                extrinsic[:, :3, :3] *= inv_s
+            elif extrinsic.ndim == 3 and extrinsic.shape[-2:] == (4, 4):
+                # Multiple cameras: (num_cams, 4, 4)
+                if not extrinsic.flags.writeable:
+                    extrinsic = extrinsic.copy()
+                    sample[key] = extrinsic
+                extrinsic[..., :3, :3] *= inv_s
                 # Translation part remains unchanged
+            else:
+                warnings.warn(
+                    f"[random_scale_transform] {key} has unexpected "
+                    f"shape={extrinsic.shape} (expected (4,4) or (N,4,4)); "
+                    "skipping extrinsic scaling for this sample."
+                )
 
     # --- any cached shifts ---
     if '__shift_amount__' in sample:

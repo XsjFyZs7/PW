@@ -149,8 +149,10 @@ def parse_args(skip_command_line=False):
                         help='Enable the PI-style flow-matching action head.')
     parser.add_argument('--action_horizon', type=int, default=10,
                         help='Number of future action steps predicted by the action head.')
-    parser.add_argument('--action_target', type=str, default='delta_ee', choices=['delta_ee', 'delta_q'],
-                        help='Action target type: Franka delta-EEF or joint-space delta-q.')
+    # P1-A §10 推荐先做 delta_q：避免 IK，可直接累计得到 q_{0:H}，更稳定可控
+    parser.add_argument('--action_target', type=str, default='delta_q', choices=['delta_ee', 'delta_q'],
+                        help='Action head output space: delta_q = joint increment (P1-A default, IK-free); '
+                             'delta_ee = end-effector increment (legacy)')
     parser.add_argument('--action_dim', type=int, default=7,
                         help='Action dimension. Franka delta-EEF and delta-q both use 7 by default.')
     parser.add_argument('--action_loss_weight', type=float, default=1.0,
@@ -193,9 +195,33 @@ def parse_args(skip_command_line=False):
                         help='Weight applied to terminal goal-reaching loss.')
     parser.add_argument('--progress_loss_weight', type=float, default=0.1,
                         help='Weight applied to progress-towards-goal loss.')
+    # ----- P1-A: loss weights & world regularization -----
+    parser.add_argument('--world_loss_weight', type=float, default=0.1,
+                        help='Lambda_w applied to world/scene loss in L_total (P1-A regularization weight).')
+    # ----- P1-A: fusion trunk (action-only adapter) -----
+    parser.add_argument('--fusion_trunk_num_layers', type=int, default=3,
+                        help='Number of Transformer Encoder layers in the P1-A fusion trunk (recommended 2-4).')
+    parser.add_argument('--fusion_trunk_num_heads', type=int, default=8,
+                        help='Number of attention heads in each P1-A fusion trunk layer.')
+    parser.add_argument('--fusion_trunk_dropout', type=float, default=0.1,
+                        help='Dropout used by P1-A fusion trunk Transformer layers.')
     # normalization
     parser.add_argument('--norm_stats_path', type=str, default='stats/droid', help='Path to folder containing precomputed JSON files with normalization statistics')
     # scene encoder (release: fixed to DINOv3 ViT-L16 multi-layer 2D)
+    # ----- P1-A: grouped learning-rate ratios (action > encoder > world) -----
+    parser.add_argument('--lr_action_ratio', type=float, default=10.0,
+                        help='Relative LR multiplier for the action param group (fusion_trunk + action_head + goal_encoder).')
+    parser.add_argument('--lr_encoder_ratio', type=float, default=3.0,
+                        help='Relative LR multiplier for the shared-encoder param group.')
+    parser.add_argument('--lr_world_ratio', type=float, default=1.0,
+                        help='Relative LR multiplier for the world-body param group (dynamics_predictor).')
+    # ----- P1-A: staged unfreeze schedule -----
+    parser.add_argument('--action_warmup_steps', type=int, default=500,
+                        help='Train only the action param group for this many steps before opening any other group.')
+    parser.add_argument('--unfreeze_encoder_after_steps', type=int, default=1500,
+                        help='Open the shared-encoder param group after this many global train steps.')
+    parser.add_argument('--unfreeze_world_after_steps', type=int, default=3000,
+                        help='Open the world-body (dynamics_predictor) param group after this many global train steps.')
     # compile / performance controls
     parser.add_argument('--disable_compile', type=str, default='false', help='Disable torch.compile for inference-only paths')
     # robot + deployment options: selection handled via deploy/robots.py (ROBOT_TYPE)
@@ -349,14 +375,93 @@ def parse_args(skip_command_line=False):
         raise ValueError("--freeze_pointworld_backbone=true requires --enable_action_head=true")
     if not args.train_scene_loss and not args.enable_action_head:
         raise ValueError("--train_scene_loss=false requires --enable_action_head=true for action-only training")
-    if args.goal_conditioned_action and args.action_target != 'delta_ee':
-        raise ValueError("Current goal-conditioned action mode supports only --action_target=delta_ee")
+    # P1-A §10: goal-conditioned training is now fully supported for BOTH delta_q and
+    # delta_ee (see todo #8 / #9 for the joint-space goal/progress degradation path and
+    # the EE-space rollout branch respectively).  The legacy delta_ee-only guard has been
+    # removed to align with the document's "start with delta_q" recommendation.
+    if args.goal_conditioned_action and args.action_target not in ('delta_ee', 'delta_q'):
+        raise ValueError(
+            "goal_conditioned_action is only supported for --action_target in "
+            f"['delta_ee', 'delta_q'], got action_target='{args.action_target}'"
+        )
+
+    # Forward-looking safety: any new action_target value added to the parser's choices
+    # above MUST also have (a) denormalization in BaseModel._maybe_run_action_head and
+    # (b) a goal/progress branch in losses._compute_goal_progress_losses.  We enforce
+    # this here so new callers don't silently lose goal/progress supervision.
+    _SUPPORTED_ACTION_TARGETS = ('delta_ee', 'delta_q')
+    if args.enable_action_head and args.action_target not in _SUPPORTED_ACTION_TARGETS:
+        raise NotImplementedError(
+            f"--action_target='{args.action_target}' is not yet fully wired into the "
+            f"P1-A training stack.  Add denormalization logic to "
+            f"BaseModel._maybe_run_action_head and a rollout branch in "
+            f"losses._compute_goal_progress_losses, then add the new value to "
+            f"_SUPPORTED_ACTION_TARGETS in arguments.py."
+        )
     if args.freeze_pointworld_backbone and args.train_scene_loss:
         raise ValueError("--freeze_pointworld_backbone=true is incompatible with --train_scene_loss=true")
     if args.goal_loss_weight < 0:
         raise ValueError(f"--goal_loss_weight must be >= 0, got {args.goal_loss_weight}")
     if args.progress_loss_weight < 0:
         raise ValueError(f"--progress_loss_weight must be >= 0, got {args.progress_loss_weight}")
+
+    # ----- P1-A: loss weight validations -----
+    if args.world_loss_weight < 0:
+        raise ValueError(f"--world_loss_weight must be >= 0, got {args.world_loss_weight}")
+
+    # ----- P1-A: fusion trunk + action-head validations -----
+    if args.enable_action_head:
+        if args.fusion_trunk_num_layers < 1:
+            raise ValueError(
+                f"--fusion_trunk_num_layers must be >= 1 (P1-A fusion trunk is mandatory "
+                f"when enable_action_head=true), got {args.fusion_trunk_num_layers}"
+            )
+        if args.fusion_trunk_num_heads < 1:
+            raise ValueError(
+                f"--fusion_trunk_num_heads must be >= 1, got {args.fusion_trunk_num_heads}"
+            )
+        if args.predictor_dim % args.fusion_trunk_num_heads != 0:
+            raise ValueError(
+                f"--predictor_dim ({args.predictor_dim}) must be divisible by "
+                f"--fusion_trunk_num_heads ({args.fusion_trunk_num_heads})"
+            )
+        if args.fusion_trunk_dropout < 0.0 or args.fusion_trunk_dropout >= 1.0:
+            raise ValueError(
+                f"--fusion_trunk_dropout must be in [0, 1), got {args.fusion_trunk_dropout}"
+            )
+
+    # ----- P1-A: grouped LR ratio validations -----
+    if args.enable_action_head:
+        if args.lr_action_ratio <= 0 or args.lr_encoder_ratio <= 0 or args.lr_world_ratio <= 0:
+            raise ValueError(
+                "--lr_action_ratio / --lr_encoder_ratio / --lr_world_ratio must all be > 0, "
+                f"got {args.lr_action_ratio} / {args.lr_encoder_ratio} / {args.lr_world_ratio}"
+            )
+        if not (args.lr_action_ratio >= args.lr_encoder_ratio >= args.lr_world_ratio):
+            raise ValueError(
+                "P1-A requires lr_action_ratio >= lr_encoder_ratio >= lr_world_ratio "
+                f"(action group fastest, world group slowest); got "
+                f"{args.lr_action_ratio} >= {args.lr_encoder_ratio} >= {args.lr_world_ratio}"
+            )
+
+    # ----- P1-A: staged unfreeze validations -----
+    if args.enable_action_head:
+        if args.action_warmup_steps < 0:
+            raise ValueError(f"--action_warmup_steps must be >= 0, got {args.action_warmup_steps}")
+        if args.unfreeze_encoder_after_steps < 0:
+            raise ValueError(
+                f"--unfreeze_encoder_after_steps must be >= 0, got {args.unfreeze_encoder_after_steps}"
+            )
+        if args.unfreeze_world_after_steps < 0:
+            raise ValueError(
+                f"--unfreeze_world_after_steps must be >= 0, got {args.unfreeze_world_after_steps}"
+            )
+        if not (args.action_warmup_steps <= args.unfreeze_encoder_after_steps <= args.unfreeze_world_after_steps):
+            raise ValueError(
+                "P1-A staged unfreeze order must be: "
+                "action_warmup_steps <= unfreeze_encoder_after_steps <= unfreeze_world_after_steps; "
+                f"got {args.action_warmup_steps} <= {args.unfreeze_encoder_after_steps} <= {args.unfreeze_world_after_steps}"
+            )
 
     if args.train_splits is not None:
         train_splits = [split.strip() for split in args.train_splits.split(',') if split.strip()]

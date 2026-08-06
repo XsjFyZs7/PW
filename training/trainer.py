@@ -368,23 +368,83 @@ class Trainer:
         return action_freq > 0 and (curr_batch - last_batch >= action_freq)
 
     def train(self):
+        if self.rank == 0:
+            _print("\n" + "=" * 80)
+            _print("[TRAIN] ENTER train()")
+            _print(
+                f"  num_epochs={self.args.num_epochs} "
+                f"epoch_count_start={self.epoch_count}"
+            )
+            max_steps = int(getattr(self.args, "max_train_steps", -1))
+            _print(f"  max_train_steps={max_steps}")
+            _print("=" * 80 + "\n")
+            sys.stdout.flush()
 
         # Only call GradScaler if AMP
         scaler = GradScaler('cuda')
-        
+
+        # ---- P1-A staged unfreeze: also force transition call at step 0 so stage 0
+        # flags are available for the very first log line.
+        self._apply_unfreeze_schedule(0)
+
         last_save_batch = 0 if self.args.save_freq > 0 else -1
         # Initialize cadence tracking with negative values to ensure first iteration triggers
         last_eval_batch = -self.args.eval_freq if self.args.eval_freq > 0 else -1
         loss_dict = {'total_loss': 0.0}
-        while self.epoch_count < self.args.num_epochs:
+        max_train_steps = int(getattr(self.args, "max_train_steps", -1))
+        stopped_by_max_steps = False
+
+        # Safety: when user explicitly sets --max_train_steps, honour that cap even if
+        # epoch_count >= num_epochs (this happens when a legacy-v1 checkpoint has a huge
+        # upstream sample_count and the fine-tune dataset is tiny). In that case we use a
+        # synthetic "epoch iteration limiter" whose sole job is to keep the train loop
+        # alive until --max_train_steps is reached.
+        user_explicit_max_steps = max_train_steps > 0
+        synthetic_max_epochs_if_capped = None
+        if user_explicit_max_steps and self.epoch_count >= self.args.num_epochs:
+            # Enough epochs so we can definitely reach the step cap in a small dataset.
+            # Each iteration of the outer loop will behave like one "epoch window".
+            synthetic_max_epochs_if_capped = 10 ** 8
+            if self.rank == 0:
+                _print(
+                    "\n[TRAIN] WARNING: epoch_count >= num_epochs but --max_train_steps>0 "
+                    "was explicitly set. Running a capped synthetic training phase until "
+                    f"--max_train_steps={max_train_steps} is reached (epoch ceiling set to "
+                    f"{synthetic_max_epochs_if_capped}).\n"
+                )
+                sys.stdout.flush()
+
+        effective_epoch_ceiling = (
+            synthetic_max_epochs_if_capped
+            if synthetic_max_epochs_if_capped is not None
+            else self.args.num_epochs
+        )
+        while self.epoch_count < effective_epoch_ceiling:
+            if max_train_steps > 0 and stopped_by_max_steps:
+                break
+
             # Create progress bar for this epoch (rank 0 only)
             if self.rank == 0:
                 tepoch = tqdm(total=len(self.train_dataloader),
                               desc=f'Initializing...',  # Will be updated in the loop
                               leave=False)
-            
+
             # Iterate through one epoch using the shared train_iter
             for train_batch_idx in range(len(self.train_dataloader)):
+                # Respect --max_train_steps early stopping *before* consuming a batch.
+                if max_train_steps > 0:
+                    adjusted_batch_count = self.curr_run_batch_count // self.world_size
+                    if adjusted_batch_count >= max_train_steps:
+                        stopped_by_max_steps = True
+                        if self.rank == 0:
+                            _print(
+                                f"\n[TRAIN] max_train_steps reached before batch "
+                                f"({adjusted_batch_count} >= {max_train_steps}). "
+                                "Stopping train loop gracefully.\n"
+                            )
+                            sys.stdout.flush()
+                        break
+
                 try:
                     train_batch = next(self.train_iter)
                 except StopIteration:
@@ -396,6 +456,14 @@ class Trainer:
                 # Divide by world_size since each process contributes to the global batch count
                 # This makes frequency checks work the same in both distributed and non-distributed settings
                 adjusted_batch_count = self.curr_run_batch_count // self.world_size
+                curr_steps = adjusted_batch_count  # one train step per adjusted batch
+
+                # ---------- P1-A: staged unfreeze (before any forward/backward) ----------
+                # Updates param.requires_grad flags according to
+                #   action_warmup_steps / unfreeze_encoder_after_steps / unfreeze_world_after_steps.
+                # Cheap: almost always a no-op after the three transition thresholds have passed.
+                self._apply_unfreeze_schedule(curr_steps)
+                self._log_active_param_group_flags(log_dict)
 
                 # eval when batch count since last eval >= eval_freq
                 if self.should_do(self.args.eval_freq, last_eval_batch, adjusted_batch_count):
@@ -482,14 +550,32 @@ class Trainer:
                     check_model_parameters_for_nan(self.model, f"after backward pass (epoch {self.epoch_count:.3f}, batch {train_batch_idx})")
 
                     log_dict['grad_norm'] = float(grad_norm)
+                    # P1-A grouped LR logging: per-group lr lines + legacy aggregate key
+                    self._log_group_lrs(log_dict)
                     if self.optimizer.param_groups:
-                        log_dict['lr'] = float(self.optimizer.param_groups[0]['lr'])
+                        # Backwards-compatible 'lr' aggregate = action-group lr, which is
+                        # the most frequently-watched indicator of training progress.
+                        log_dict['lr'] = float(self.optimizer.param_groups[self.PG_ACTION]['lr'])
 
                     scaler.step(self.optimizer)
                     scaler.update()
 
                     # Final check for NaN in model parameters after optimizer step
                     check_model_parameters_for_nan(self.model, f"after optimizer step (epoch {self.epoch_count:.3f}, batch {train_batch_idx})")
+
+                    # Exit early if we already hit the step cap *after* completing this step.
+                    if max_train_steps > 0:
+                        adjusted_batch_count = self.curr_run_batch_count // self.world_size
+                        if adjusted_batch_count >= max_train_steps:
+                            stopped_by_max_steps = True
+                            if self.rank == 0:
+                                _print(
+                                    f"\n[TRAIN] max_train_steps reached after optimizer "
+                                    f"step ({adjusted_batch_count} >= {max_train_steps}). "
+                                    "Stopping train loop gracefully.\n"
+                                )
+                                sys.stdout.flush()
+                            break
                 
                 except NaNDetectionError as nan_error:
                     # Handle NaN detection error
@@ -520,7 +606,7 @@ class Trainer:
 
                 # For aggregated metrics, you can all_reduce if desired, then average on rank=0.
                 for k, v in loss_dict.items():
-                    # convert NaN to 0 so reduce works; keep a flag if you still want NaN in logs
+                    # convert NaN to 0 so reduce works; keep a flag if you still want NaN in logs
                     is_nan = isinstance(v, float) and math.isnan(v)
                     val_tensor = torch.tensor([0.0 if is_nan else float(v)],
                                             device=self.device, dtype=torch.float)
@@ -532,6 +618,47 @@ class Trainer:
 
                     avg_val = val_tensor.item() / self.world_size
                     log_dict[f"train/{k}"] = float('nan') if is_nan else avg_val
+
+                # ---------- P1-A / todo #13: grouped LR + loss logging ----------
+                # (1) Per-param-group LR, diagnostic for staged unfreeze & grouped schedule.
+                #     Fall back to NaN when optimizer/param_groups not yet constructed (edge cases).
+                _opt = getattr(self, "optimizer", None)
+                _pgs = getattr(_opt, "param_groups", None)
+                _pg_count = len(_pgs) if _pgs is not None else 0
+                for _pg_idx, _pg_name in ((self.PG_ACTION, "lr_action"),
+                                          (self.PG_ENCODER, "lr_encoder"),
+                                          (self.PG_WORLD, "lr_world")):
+                    if _pg_idx < _pg_count:
+                        log_dict[f"train/{_pg_name}"] = float(_pgs[_pg_idx]["lr"])
+                    else:
+                        log_dict[f"train/{_pg_name}"] = float('nan')
+                # Legacy aggregate "lr" fallback → action lr (most salient indicator of progress).
+                if _pg_count > self.PG_ACTION and "train/lr" not in log_dict:
+                    log_dict["train/lr"] = float(_pgs[self.PG_ACTION]["lr"])
+
+                # (2) Explicit raw vs. weighted loss lines for every P1-A loss term.
+                #     losses.py (todo #5) guarantees the *_raw / *_weighted key variants.
+                _loss_aliases = [
+                    # (log_suffix, raw_key_candidates, weighted_key_candidates)
+                    ("action",   ("action_loss_raw",   "action_loss"),   ("action_loss_weighted",   "action_loss")),
+                    ("goal",     ("goal_loss_raw",     "goal_loss"),     ("goal_loss_weighted",     "goal_loss")),
+                    ("progress", ("progress_loss_raw", "progress_loss"), ("progress_loss_weighted", "progress_loss")),
+                    ("world",    ("world_loss_raw",    "scene_loss_raw",    "scene_loss"),
+                                 ("world_loss_weighted", "scene_loss_weighted", "scene_loss")),
+                ]
+                for _suffix, _raw_keys, _weighted_keys in _loss_aliases:
+                    _raw_val = float('nan')
+                    for _rk in _raw_keys:
+                        if f"train/{_rk}" in log_dict and not math.isnan(log_dict[f"train/{_rk}"]):
+                            _raw_val = log_dict[f"train/{_rk}"]
+                            break
+                    _w_val = float('nan')
+                    for _wk in _weighted_keys:
+                        if f"train/{_wk}" in log_dict and not math.isnan(log_dict[f"train/{_wk}"]):
+                            _w_val = log_dict[f"train/{_wk}"]
+                            break
+                    log_dict[f"train/loss_{_suffix}_raw"] = _raw_val
+                    log_dict[f"train/loss_{_suffix}_weighted"] = _w_val
                 # Increment counters
                 # batch_count is the global count across all processes and runs
                 # curr_run_batch_count is reset each time training starts
@@ -568,7 +695,25 @@ class Trainer:
             # Close progress bar for this epoch (rank 0 only)
             if self.rank == 0:
                 tepoch.close()
+
+            if max_train_steps > 0 and stopped_by_max_steps:
+                break
             
+        if self.rank == 0:
+            _print("\n" + "=" * 80)
+            _print("[TRAIN] EXIT train()")
+            _print(
+                f"  epoch_count_end={self.epoch_count} "
+                f"batch_count={self.batch_count} "
+                f"sample_count={self.sample_count}"
+            )
+            if stopped_by_max_steps:
+                _print("  exit_reason=max_train_steps")
+            else:
+                _print(f"  exit_reason=num_epochs ({self.args.num_epochs})")
+            _print("=" * 80 + "\n")
+            sys.stdout.flush()
+
         return 0
 
     @torch.no_grad()
@@ -650,18 +795,335 @@ class Trainer:
 
         return all_metrics
 
-    def _create_optimizer(self):
-        """Create a single AdamW optimizer over all trainable parameters."""
+    # ------------------------------------------------------------------
+    # P1-A: grouped optimizer + staged unfreeze
+    # ------------------------------------------------------------------
+
+    # Param-group index constants used throughout Trainer.  We keep them
+    # explicit (instead of string keys) so that param_groups indexing is
+    # unambiguous and cheap in the hot train-loop path.
+    PG_ACTION = 0
+    PG_ENCODER = 1
+    PG_WORLD = 2
+    PG_NAMES = ("action", "encoder", "world")
+
+    def _collect_params_by_predicate(self, module, predicate_fn, memo=None):
+        """Walk module tree exactly once and collect params where predicate(p, name) holds.
+
+        Returns (params, seen_ids_set).  Caller is responsible for ensuring different
+        predicate groups produce disjoint sets (the caller guarantees this for the
+        action/encoder/world split below).
+        """
+        if memo is None:
+            memo = set()
+        out = []
+        for name, param in module.named_parameters(recurse=True):
+            pid = id(param)
+            if pid in memo:
+                continue
+            memo.add(pid)
+            if predicate_fn(param, name):
+                out.append(param)
+        return out, memo
+
+    def _build_param_groups(self):
+        """Split the BaseModel parameters into three disjoint groups + ratios + LR.
+
+        Group semantics (P1-A §11):
+            action  : fusion_trunk + action_head + goal_encoder
+                        → highest LR, always active from step 0
+            encoder : scene_feature_encoder.feat_proj (ONLY trainable proj layer inside SFE,
+                        DINOv3 backbone stays frozen as per SFE._freeze_encoder)
+                      + robot_proj + time_embed + robot_type_emb
+                        → medium LR, unfrozen after action warmup
+            world   : dynamics_predictor (≈76% params in the original ckpt)
+                        → lowest LR, unfrozen last
+
+        All three groups are always present in optimizer.param_groups, even when some
+        params are frozen at a given stage.  Freeze/defreeze is implemented via
+        param.requires_grad toggling, so AdamW per-group momentum buffers are
+        preserved across unfreeze boundaries (much more stable than re-creating the
+        optimizer).
+        """
         model = self.model.module if self.args.distributed else self.model
-        params = [p for p in model.parameters() if p.requires_grad]
-        if not params:
-            raise ValueError("No trainable parameters found when creating optimizer")
+
+        def _in_action_group(param, name):
+            return (
+                name.startswith("fusion_trunk.")
+                or name.startswith("action_head.")
+                or name.startswith("goal_encoder.")
+            )
+
+        def _in_encoder_group(param, name):
+            # P1-A encoder 组：共享表征相关的模块。
+            # 注意：这里 name 前缀写得相对宽（包含整个 scene_feature_encoder），原因是：
+            # - 训练期这些参数里大部分（例如 DINOv3 backbone、SceneEncoder2D）本来就是 frozen；
+            # - 但未来若解冻、或新增一个可训练的子模块（例如新增 LayerNorm），
+            #   宽前缀可以保证它们一定落到 encoder 组（中等 lr）里，而不会被错分或
+            #   再次触发 orphan 报警。
+            return (
+                name.startswith("scene_feature_encoder.")
+                or name.startswith("robot_proj.")
+                or name.startswith("time_embed.")
+                or name == "robot_type_emb"
+            )
+
+        def _in_world_group(param, name):
+            return name.startswith("dynamics_predictor.")
+
+        action_params = []
+        encoder_params = []
+        world_params = []
+        seen_ids: set[int] = set()
+        for name, param in model.named_parameters(recurse=True):
+            pid = id(param)
+            if pid in seen_ids:
+                continue
+            seen_ids.add(pid)
+
+            # Mutual-exclusion order (most specific first):
+            #   action > encoder > world.
+            # This avoids any predicate-order / memo bugs that can happen when
+            # walking the module tree multiple times.
+            in_action = (
+                name.startswith("fusion_trunk.")
+                or name.startswith("action_head.")
+                or name.startswith("goal_encoder.")
+            )
+            in_encoder = (
+                not in_action
+                and (
+                    name.startswith("scene_feature_encoder.")
+                    or name.startswith("robot_proj.")
+                    or name.startswith("time_embed.")
+                    or name == "robot_type_emb"
+                )
+            )
+            in_world = (
+                (not in_action) and (not in_encoder) and
+                name.startswith("dynamics_predictor.")
+            )
+
+            if in_action:
+                action_params.append(param)
+            elif in_encoder:
+                encoder_params.append(param)
+            elif in_world:
+                world_params.append(param)
+            else:
+                # Not in any group.  We do NOT raise here immediately:
+                # frozen weights (DINOv3 backbone etc.) are intentionally kept
+                # out of the optimizer; the orphan check below only runs on
+                # *trainable* params to enforce P1-A §11 grouping contract.
+                pass
+
+        # Safety net: any TRAINABLE parameter not covered by the three groups
+        # above is a real contract violation and must fail loud.
+        #
+        # IMPORTANT: we intentionally ignore frozen parameters here.  The P1-A
+        # contract in §11 only governs how *trainable* parameters are split for
+        # grouped LR / staged unfreeze.  Parameters such as DINOv3 backbone
+        # weights (kept frozen via SceneEncoder2D._freeze_encoder or via
+        # freeze_pointworld_backbone=true) do not need to appear inside any
+        # optimizer param group -- listing them would only waste optimizer state
+        # memory.  Relying on `requires_grad` here keeps this check stable both
+        # before and after staged unfreezing in the hot train loop.
+        accounted = set()
+        for grp in (action_params, encoder_params, world_params):
+            for p in grp:
+                accounted.add(id(p))
+        orphans = []
+        for name, p in model.named_parameters():
+            if id(p) in accounted:
+                continue
+            if not p.requires_grad:
+                # Permitted: these are frozen backbone / legacy weights kept out
+                # of the optimizer intentionally.
+                continue
+            orphans.append(name)
+        if orphans:
+            raise RuntimeError(
+                "P1-A param-group partitioning found TRAINABLE parameters not covered by "
+                "action/encoder/world predicate groups.  This usually means a new module "
+                "was added to BaseModel without updating _build_param_groups.\n"
+                f"  Orphan names (first 10 shown): {orphans[:10]}\n"
+                f"  Total trainable orphans: {len(orphans)}"
+            )
+
+        base_lr = float(self.args.base_lr)
+        if getattr(self.args, "enable_action_head", False):
+            lr_action = base_lr * float(getattr(self.args, "lr_action_ratio", 10.0))
+            lr_encoder = base_lr * float(getattr(self.args, "lr_encoder_ratio", 3.0))
+            lr_world = base_lr * float(getattr(self.args, "lr_world_ratio", 1.0))
+        else:
+            # No action head → legacy single-group behaviour with base_lr everywhere
+            lr_action = lr_encoder = lr_world = base_lr
+
+        def _make_group(params, lr, name):
+            if not params:
+                # Still need a valid group for later bookkeeping; add a placeholder
+                # zero-tensor param so that optimizer construction never fails, but
+                # make sure rank-0 logs a warning so the user knows it's empty.
+                placeholder = torch.zeros(1, device=next(model.parameters()).device)
+                placeholder.requires_grad = False
+                return {"params": [placeholder], "lr": lr, "pg_name": name, "_pg_empty": True}
+            return {"params": params, "lr": lr, "pg_name": name, "_pg_empty": False}
+
+        groups = [
+            _make_group(action_params,  lr_action,  "action"),
+            _make_group(encoder_params, lr_encoder, "encoder"),
+            _make_group(world_params,   lr_world,   "world"),
+        ]
+
+        # ---- P1-A staged-unfreeze initial state ----
+        # action 组从 step 0 起就是可训练 (warm start)；encoder/world 初始关闭。
+        # 注意：_make_group 已经保证了 placeholder 是 requires_grad=False，所以不会
+        # 因空组引入额外的可训练参数。
+        for p in action_params:
+            p.requires_grad_(True)
+        for p in encoder_params:
+            p.requires_grad_(False)
+        for p in world_params:
+            p.requires_grad_(False)
+
+        if self.rank == 0:
+            total_count = sum(p.numel() for g in groups for p in g["params"] if not g.get("_pg_empty", False))
+            counts = [sum(p.numel() for p in g["params"]) if not g.get("_pg_empty", False) else 0 for g in groups]
+            ratios = [f"{c/total_count*100:.2f}%" if total_count > 0 else "0%" for c in counts]
+            _print("\n" + "="*64)
+            _print("P1-A grouped optimizer (AdamW with 3 param groups)")
+            _print("="*64)
+            names_lrs = [
+                ("action",  lr_action,  counts[0], ratios[0], getattr(self.args, "lr_action_ratio", None)),
+                ("encoder", lr_encoder, counts[1], ratios[1], getattr(self.args, "lr_encoder_ratio", None)),
+                ("world",   lr_world,   counts[2], ratios[2], getattr(self.args, "lr_world_ratio", None)),
+            ]
+            for n, lr, cnt, r, ratio in names_lrs:
+                ratio_str = f" (×{ratio})" if ratio is not None else ""
+                _print(f"  {n:<8s}: lr={lr:.3e}{ratio_str}  params={cnt:>12,}  {r}")
+            _print(f"  total  : {total_count:,}")
+            if any(g.get("_pg_empty", False) for g in groups):
+                empty_names = [g["pg_name"] for g in groups if g.get("_pg_empty", False)]
+                _print(f"  ⚠ empty param groups: {empty_names}")
+            _print("="*64 + "\n")
+
+        return groups, (action_params, encoder_params, world_params)
+
+    def _create_optimizer(self):
+        """P1-A grouped AdamW: 3 param groups with disjoint LR ratios.
+
+        See _build_param_groups for group semantics and LR scheduling.
+        """
+        param_groups, _raw_lists = self._build_param_groups()
+        self._pg_raw_lists = _raw_lists  # (action_params, encoder_params, world_params)
         self.optimizer = torch.optim.AdamW(
-            params,
+            [g for g in param_groups],
+            # NOTE: the per-group 'lr' keys above override base_lr here for each group;
+            # we still pass base_lr so that lr_schedulers (if added later) see a sane default.
             lr=self.args.base_lr,
             weight_decay=self.args.weight_decay,
         )
         if self.rank == 0:
-            total_count = sum(p.numel() for p in params)
-            _print("\nOptimizer parameters:")
-            _print(f"  Total trainable: {total_count:,} elements\n")
+            total_count = sum(
+                p.numel()
+                for g in self.optimizer.param_groups
+                for p in g["params"]
+                if not g.get("_pg_empty", False)
+            )
+            _print("Optimizer created.")
+            _print(f"  Total params covered by param_groups: {total_count:,}\n")
+
+    def _apply_unfreeze_schedule(self, curr_steps: int):
+        """Call once per train step BEFORE forward/backward.
+
+        Transitions:
+            steps <  action_warmup_steps                   : only action group trainable
+            steps >= action_warmup_steps and < unfreeze_encoder_after_steps
+                                                          : action + encoder trainable
+            steps >= unfreeze_encoder_after_steps
+                and  < unfreeze_world_after_steps           : action + encoder (world still frozen)
+            steps >= unfreeze_world_after_steps            : all three groups trainable
+
+        Returns True iff ANY transition happened this call (useful for logging +
+        optional dist.barrier sync in debug builds).
+        """
+        if not getattr(self.args, "enable_action_head", False):
+            return False
+
+        warmup = int(getattr(self.args, "action_warmup_steps", 0))
+        enc_th = int(getattr(self.args, "unfreeze_encoder_after_steps", warmup))
+        wrd_th = int(getattr(self.args, "unfreeze_world_after_steps", enc_th))
+
+        if not hasattr(self, "_unfreeze_stage"):
+            self._unfreeze_stage = -1
+
+        # Determine current target stage
+        if curr_steps < warmup:
+            target_stage = 0  # action only
+        elif curr_steps < enc_th:
+            target_stage = 1  # action + encoder
+        else:
+            target_stage = 2  # action + encoder (world transition at wrd_th handled separately)
+        # world transition is a separate flag (can coincide with encoder transition)
+        world_open = curr_steps >= wrd_th
+        # Canonical combined stage id for logging: 0/1/2/3 = action only / +enc / +enc(world frozen long time) / +world
+        if target_stage == 0:
+            combined_stage = 0
+        elif target_stage == 1 and not world_open:
+            combined_stage = 1
+        elif target_stage >= 1 and not world_open:
+            combined_stage = 2
+        else:
+            combined_stage = 3
+
+        changed = False
+        if not hasattr(self, "_combined_stage") or self._combined_stage != combined_stage:
+            changed = True
+            self._combined_stage = combined_stage
+
+            action_params, encoder_params, world_params = self._pg_raw_lists
+
+            # Always set action grad (should already be True; defensive)
+            for p in action_params:
+                if not p.requires_grad:
+                    p.requires_grad_(True)
+
+            encoder_should_train = (target_stage >= 1)
+            for p in encoder_params:
+                if bool(p.requires_grad) != encoder_should_train:
+                    p.requires_grad_(encoder_should_train)
+
+            for p in world_params:
+                if bool(p.requires_grad) != world_open:
+                    p.requires_grad_(world_open)
+
+            if self.rank == 0:
+                stage_desc = [
+                    "ACTION ONLY (warmup)",
+                    "ACTION + ENCODER",
+                    "ACTION + ENCODER (world frozen — extended encoder phase)",
+                    "ACTION + ENCODER + WORLD (full P1-A)",
+                ]
+                _print(
+                    f"\n[P1-A unfreeze] step={curr_steps} → stage {combined_stage}: "
+                    f"{stage_desc[combined_stage]}\n"
+                )
+
+        return changed
+
+    def _log_group_lrs(self, log_dict: dict) -> None:
+        """Append per-group LR values to a wandb-friendly log dict."""
+        # Guard against very early-init calls where optimizer not yet built
+        if not hasattr(self, "optimizer") or self.optimizer is None:
+            return
+        for idx, name in enumerate(self.PG_NAMES):
+            if idx < len(self.optimizer.param_groups):
+                log_dict[f"lr/{name}"] = float(self.optimizer.param_groups[idx]["lr"])
+
+    def _log_active_param_group_flags(self, log_dict: dict) -> None:
+        if not hasattr(self, "_combined_stage"):
+            return
+        s = self._combined_stage
+        log_dict["train_stage_action_only"] = float(s == 0)
+        log_dict["train_stage_action_encoder"] = float(1 <= s <= 2)
+        log_dict["train_stage_full_p1a"] = float(s == 3)
