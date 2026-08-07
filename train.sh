@@ -1,18 +1,22 @@
-export WANDB_MODE=disabled
-export CUDA_VISIBLE_DEVICES=5
+export WANDB_API_KEY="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"
+export WANDB_MODE=online
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
+export TORCH_DISTRIBUTED_DEBUG=DETAIL
 
 DOMAIN="droid"
-DATA_DIR="/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side"
+DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts"
 NORM_STATS_DIR="stats/droid"
-CKPT="/home/models/PointWorld/PointWorld_models/large-droid/model-best.pt"
-EXP_NAME="p1a_smoke_ablation_world_loss_0_$(date +%Y%m%d_%H%M%S)"
+CKPT="/home/models/PointWorld/large-droid/model-best.pt"
+EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_8gpu_$(date +%Y%m%d_%H%M%S)"
 
-python3 train.py \
+torchrun --standalone --nproc_per_node=8 train.py \
   --domains="${DOMAIN}" \
   --data_dirs="${DATA_DIR}" \
   --norm_stats_path="${NORM_STATS_DIR}" \
   --model_path="${CKPT}" \
   --device=cuda \
+  --distributed=true \
   --ptv3_size=large \
   --predictor_dim=256 \
   --enable_action_head=true \
@@ -21,7 +25,7 @@ python3 train.py \
   --action_horizon=10 \
   --action_dim=7 \
   --train_scene_loss=true \
-  --world_loss_weight=0.0 \
+  --world_loss_weight=0.1 \
   --freeze_pointworld_backbone=false \
   --fusion_trunk_num_layers=3 \
   --fusion_trunk_num_heads=8 \
@@ -29,15 +33,15 @@ python3 train.py \
   --lr_action_ratio=10.0 \
   --lr_encoder_ratio=3.0 \
   --lr_world_ratio=1.0 \
-  --action_warmup_steps=20 \
-  --unfreeze_encoder_after_steps=40 \
-  --unfreeze_world_after_steps=60 \
-  --batch_size=2 \
-  --num_workers=4 \
+  --action_warmup_steps=500 \
+  --unfreeze_encoder_after_steps=1500 \
+  --unfreeze_world_after_steps=3000 \
+  --batch_size=8 \
+  --eval_batch_size=4 \
+  --num_workers=8 \
   --grad_clip_max_norm=5.0 \
-  --seed=0 \
+  --seed=42 \
   --deterministic_train=false \
-  --disable_compile=true \
-  --max_train_steps=80 \
+  --disable_compile=false \
   --exp_name="${EXP_NAME}" \
   --log_dir="train_logs"

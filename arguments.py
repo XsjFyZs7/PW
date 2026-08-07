@@ -88,6 +88,8 @@ def parse_args(skip_command_line=False):
     parser.add_argument('--distributed', '-ddp', type=str, default='false', help='Use DDP')
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--batch_size', '-b', type=int, default=22)
+    parser.add_argument('--eval_batch_size', type=int, default=None,
+                        help='Batch size used for eval/test loops. None means reuse --batch_size.')
     parser.add_argument('--num_epochs', '-ne', type=int, default=200)
     parser.add_argument('--num_workers', '-nw', type=int, default=16)
     parser.add_argument('--eval_num_workers', '-enw', type=int, default=5)
@@ -320,6 +322,11 @@ def parse_args(skip_command_line=False):
             f"Expected: {expected_scene_features}"
         )
     # validate and default
+    if args.eval_batch_size is None:
+        args.eval_batch_size = args.batch_size
+    if args.eval_batch_size < 1:
+        raise ValueError(f"--eval_batch_size must be >= 1, got {args.eval_batch_size}")
+
     args.domains = [name.strip() for name in args.domains.split(',')] if args.domains else []
     if any(domain.startswith('droid') for domain in args.domains):
         args.dynamics_head_init_scale = 1.0

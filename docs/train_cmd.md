@@ -221,7 +221,7 @@ python3 train.py \
 
 ## 4. Track 2：正式基线 Stable Baseline（建议做正式实验时用）
 
-这是推荐作为 P1-A 基线的完整命令，核心参数：
+这是推荐作为 P1-A 基线的完整命令，**使用全 8 卡 DDP 训练**，数据来自全局聚合的 franka_part1~4（8:1:1 split）WDS 根目录。核心参数：
 
 - `goal_conditioned_action=true`
 - `action_target=delta_q`
@@ -229,20 +229,22 @@ python3 train.py \
 - `fusion_trunk_num_layers=3`
 - `lr_action:lr_encoder:lr_world = 10:3:1`
 - `action_warmup_steps=500` → `unfreeze_encoder_after_steps=1500` → `unfreeze_world_after_steps=3000`
+- 训练数据：`/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts/`（全局 train/test/valid + metadata_rank0.json 已生成）
+- 并行方式：`torchrun --nproc_per_node=8`，每卡 batch_size=8，等效总 batch=64
 
 正式实验建议开 wandb online，方便直接看分组 lr、各组 loss、goal distance 曲线。
 
 ```bash
 export WANDB_MODE=online
-export CUDA_VISIBLE_DEVICES=5
+export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 DOMAIN="droid"
-DATA_DIR="/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side"
+DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts"
 NORM_STATS_DIR="stats/droid"
 CKPT="/home/models/PointWorld/PointWorld_models/large-droid+behavior/model-best.pt"
-EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_$(date +%Y%m%d_%H%M%S)"
+EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_8gpu_$(date +%Y%m%d_%H%M%S)"
 
-python3 train.py \
+torchrun --standalone --nproc_per_node=8 train.py \
   --domains="${DOMAIN}" \
   --data_dirs="${DATA_DIR}" \
   --norm_stats_path="${NORM_STATS_DIR}" \
@@ -277,9 +279,10 @@ python3 train.py \
   --log_dir="train_logs"
 ```
 
-如果显存不够：
-- 先降 `--batch_size` 到 4 或 2
+如果某张卡显存不够：
+- 先按 **单卡** 调小 `--batch_size` 到 4 或 2（每卡独立减少，总 batch 会同比例缩小）
 - batch_size 如果调小，可适当调小 `--num_workers`
+- 若只想用部分卡，例如 4 卡：`CUDA_VISIBLE_DEVICES=0,1,2,3` + `--nproc_per_node=4`
 
 ---
 

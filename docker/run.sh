@@ -48,7 +48,7 @@ if ! ls -1 "${DINO_HOST_DIR}"/*.pth >/dev/null 2>&1; then
   echo "No .pth files found under DINO_HOST_DIR: ${DINO_HOST_DIR}" >&2
   exit 1
 fi
-DATASETS_PATH="${DATASETS_PATH:-$(readlink -f /home/wangyuhan/datasets 2>/dev/null || echo /home/wangyuhan/datasets)}"
+DATASETS_PATH="${DATASETS_PATH:-$(readlink -f /home/datasets 2>/dev/null || echo /home/datasets)}"
 
 MPPI_HOST_DIR="${MPPI_HOST_DIR:-$(readlink -f /home/wangyuhan/MPPI 2>/dev/null || echo /home/wangyuhan/MPPI)}"
 if [[ ! -d "${MPPI_HOST_DIR}" ]]; then

@@ -246,8 +246,10 @@ def build_dataloader(args, mode, rank=0, world_size=1, override_splits=None, for
             dataset = wds.RandomMix(datasets, freqs)
 
     # Set the dataset length based on aggregated metadata
+    # Train uses --batch_size; eval/test uses --eval_batch_size (defaults to batch_size when unset)
+    effective_batch_size = args.batch_size if mode == 'train' else args.eval_batch_size
     # Calculate number of batches per rank such that all ranks together cover the full dataset
-    total_batches_needed = int(np.ceil(total_samples / args.batch_size))
+    total_batches_needed = int(np.ceil(total_samples / effective_batch_size))
     batches_per_rank = int(np.ceil(total_batches_needed / world_size))
     assert batches_per_rank > 0, f"[{mode}] Batches per rank must be greater than 0, got {batches_per_rank} for total_batches_needed={total_batches_needed} and world_size={world_size}"
 
@@ -267,7 +269,7 @@ def build_dataloader(args, mode, rank=0, world_size=1, override_splits=None, for
         num_workers = min(num_workers, args.eval_num_workers)  # only use max 5 workers for eval
     dataloader = wds.WebLoader(
         dataset,  # we are recommended to use dataset.batched() but it's not working with random mix
-        batch_size=args.batch_size,
+        batch_size=effective_batch_size,
         collate_fn=partial(custom_collate_fn, args=args),
         num_workers=num_workers,
         pin_memory=True,

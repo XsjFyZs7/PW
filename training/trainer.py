@@ -114,11 +114,17 @@ class Trainer:
         self.model.to(self.device)
         # Wrap in DDP if using multiple processes
         if self.args.distributed:
+            # For staged unfreeze (action warmup -> encoder unfreeze -> world unfreeze) and
+            # optional world/goal/action branches, some parameters can legitimately skip grad
+            # for an iteration. Use find_unused_parameters=True to keep DDP reducer correct.
+            # Users can still force False via env when they confirm a fully-static forward.
+            fup_env = os.environ.get("FIND_UNUSED_PARAMETERS", "1")
+            find_unused_parameters = str(fup_env).lower() not in ("0", "false", "no", "off")
             self.model = DDP(
                 self.model,
                 device_ids=[self.device],
                 output_device=self.device,
-                find_unused_parameters=False,
+                find_unused_parameters=find_unused_parameters,
             )
         if self.rank == 0:
             wandb.watch(self.model, log='all')
@@ -178,13 +184,27 @@ class Trainer:
         return self.save_dir
     
     def setup_distributed(self):
-        """Initialize Torch Distributed if requested and set device."""
-        ### DDP CHANGE ###
-        if self.args.distributed:
+        """Initialize Torch Distributed if requested and set device.
+
+        Backwards-compatible guard: when launched via `torchrun`, the env vars
+        WORLD_SIZE / LOCAL_RANK / RANK are injected automatically.  If we detect
+        a multi-process launch but the user forgot --distributed=true, we still
+        initialize DDP and bind each rank to the correct CUDA device instead of
+        silently stacking all ranks on cuda:0.
+        """
+        env_world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        has_torchrun_env = (
+            env_world_size > 1 or "LOCAL_RANK" in os.environ or "RANK" in os.environ
+        )
+        effectively_distributed = bool(self.args.distributed) or has_torchrun_env
+        if effectively_distributed and not torch.distributed.is_initialized():
             dist.init_process_group(backend="nccl", init_method="env://")
+        if dist.is_available() and dist.is_initialized():
+            # Promote args.distributed so the rest of trainer.py stays consistent
+            self.args.distributed = True
             self.rank = dist.get_rank()
             self.world_size = dist.get_world_size()
-            local_rank = int(os.environ["LOCAL_RANK"])
+            local_rank = int(os.environ.get("LOCAL_RANK", str(self.rank)))
             self.device = torch.device(f"cuda:{local_rank}")
             torch.cuda.set_device(local_rank)
         else:
@@ -324,6 +344,15 @@ class Trainer:
                 batch = {k: v.to(device, non_blocking=True) if torch.is_tensor(v) else v
                          for k, v in batch.items()}
 
+                # Use real per-batch size instead of a global args.batch_size so this
+                # accumulator stays correct for train-set eval vs. test-set eval even when
+                # --eval_batch_size differs from --batch_size.
+                cur_batch_size = 0
+                for _v in batch.values():
+                    if torch.is_tensor(_v) and _v.ndim >= 1:
+                        cur_batch_size = int(_v.shape[0])
+                        break
+
                 with torch.autocast('cuda', dtype=self.amp_dtype):
                     outputs = self.model(batch, training=False)
                     _, loss_dict = (
@@ -337,11 +366,11 @@ class Trainer:
                 for k, v in loss_dict.items():
                     if isinstance(v, torch.Tensor):
                         if v.numel() == 1 and not torch.isnan(v):
-                            metrics[k] += v * self.args.batch_size
-                            counts[k]  += self.args.batch_size
+                            metrics[k] += v * cur_batch_size
+                            counts[k]  += cur_batch_size
                     elif isinstance(v, (int, float)) and not math.isnan(v):
-                        metrics[k] += v * self.args.batch_size
-                        counts[k]  += self.args.batch_size
+                        metrics[k] += v * cur_batch_size
+                        counts[k]  += cur_batch_size
 
         # all‑reduce
         if self.args.distributed:
@@ -743,6 +772,16 @@ class Trainer:
                 if i >= max_num_batches:
                     break
                 batch = {k: v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+
+                # Use real per-batch size instead of args.batch_size. full_eval runs this
+                # helper over both self.train_dataloader and self.test_dataloader which
+                # may have different batch sizes once --eval_batch_size is enabled.
+                cur_batch_size = 0
+                for _v in batch.values():
+                    if torch.is_tensor(_v) and _v.ndim >= 1:
+                        cur_batch_size = int(_v.shape[0])
+                        break
+
                 # Forward pass
                 with torch.autocast(device_type='cuda', dtype=self.amp_dtype):
                     outputs = self.model(batch, training=False)
@@ -752,11 +791,11 @@ class Trainer:
                 for k, v in loss_dict.items():
                     if isinstance(v, torch.Tensor):
                         if (v.numel() == 1 or v.dim() == 0) and not torch.isnan(v):
-                            metrics[k] += v * self.args.batch_size
-                            counts[k] += self.args.batch_size
+                            metrics[k] += v * cur_batch_size
+                            counts[k] += cur_batch_size
                     elif isinstance(v, (int, float)) and not math.isnan(v):
-                        metrics[k] += v * self.args.batch_size
-                        counts[k] += self.args.batch_size
+                        metrics[k] += v * cur_batch_size
+                        counts[k] += cur_batch_size
 
             # Aggregate metrics across GPUs if distributed
             if self.args.distributed:
