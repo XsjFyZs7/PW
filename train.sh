@@ -1,0 +1,43 @@
+export WANDB_MODE=disabled
+export CUDA_VISIBLE_DEVICES=5
+
+DOMAIN="droid"
+DATA_DIR="/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side"
+NORM_STATS_DIR="stats/droid"
+CKPT="/home/models/PointWorld/PointWorld_models/large-droid/model-best.pt"
+EXP_NAME="p1a_smoke_ablation_world_loss_0_$(date +%Y%m%d_%H%M%S)"
+
+python3 train.py \
+  --domains="${DOMAIN}" \
+  --data_dirs="${DATA_DIR}" \
+  --norm_stats_path="${NORM_STATS_DIR}" \
+  --model_path="${CKPT}" \
+  --device=cuda \
+  --ptv3_size=large \
+  --predictor_dim=256 \
+  --enable_action_head=true \
+  --goal_conditioned_action=true \
+  --action_target=delta_q \
+  --action_horizon=10 \
+  --action_dim=7 \
+  --train_scene_loss=true \
+  --world_loss_weight=0.0 \
+  --freeze_pointworld_backbone=false \
+  --fusion_trunk_num_layers=3 \
+  --fusion_trunk_num_heads=8 \
+  --fusion_trunk_dropout=0.1 \
+  --lr_action_ratio=10.0 \
+  --lr_encoder_ratio=3.0 \
+  --lr_world_ratio=1.0 \
+  --action_warmup_steps=20 \
+  --unfreeze_encoder_after_steps=40 \
+  --unfreeze_world_after_steps=60 \
+  --batch_size=2 \
+  --num_workers=4 \
+  --grad_clip_max_norm=5.0 \
+  --seed=0 \
+  --deterministic_train=false \
+  --disable_compile=true \
+  --max_train_steps=80 \
+  --exp_name="${EXP_NAME}" \
+  --log_dir="train_logs"

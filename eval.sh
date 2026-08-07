@@ -3,8 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")" && pwd)"
 
-MODEL_PATH="${MODEL_PATH:-/home/models/PointWorld/large-droid+behavior/model-best.pt}"
-DATA_DIR="${DATA_DIR:-/home/datasets/FrankaNav/Tests/newdata_test}"
+MODEL_PATH="${MODEL_PATH:-/home/models/PointWorld/PointWorld_models/large-droid+behavior/model-best.pt}"
+DATA_DIR="${DATA_DIR:-/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side}"
 EVAL_NUM_BATCHES="${EVAL_NUM_BATCHES:-20}"
 BATCH_SIZE="${BATCH_SIZE:-1}"
 

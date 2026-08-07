@@ -216,6 +216,72 @@ def build_ptv3(channels, args):
     )
 
 
+class FusionTrunk(nn.Module):
+    """Action-only fusion adapter for P1-A.
+
+    P1-A §5.1 / §8.2 必做项：
+    - 输入：拼接后的 condition tokens (B, N_tokens, C) + bool mask (B, N_tokens)
+      tokens 来源严格因果：scene_feat0 + robot_feat[:,0] + goal_token
+    - 结构：2-4 层 Pre-LN Transformer Encoder（等价结构亦可）
+    - 输出：同 shape 的 fused tokens (B, N_tokens, C)
+    - 关键约束：本模块只服务于 action 路径，不读取任何 world branch /
+      dynamics_predictor 的激活，绝不在 action 决策侧引入 future-conditioned 信息。
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        num_layers: int = 3,
+        num_heads: int = 8,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        if channels % num_heads != 0:
+            raise ValueError(
+                f"FusionTrunk channels ({channels}) must be divisible by num_heads ({num_heads})"
+            )
+        self.channels = channels
+        self.num_layers = num_layers
+
+        self.input_norm = nn.LayerNorm(channels)
+        dim_ff = 4 * channels
+        self.layers = nn.ModuleList(
+            [
+                nn.TransformerEncoderLayer(
+                    d_model=channels,
+                    nhead=num_heads,
+                    dim_feedforward=dim_ff,
+                    dropout=dropout,
+                    activation="gelu",
+                    batch_first=True,
+                    norm_first=True,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.output_norm = nn.LayerNorm(channels)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if tokens.ndim != 3 or tokens.shape[-1] != self.channels:
+            raise ValueError(
+                f"FusionTrunk expects tokens of shape (B, N, {self.channels}), "
+                f"got {tuple(tokens.shape)}"
+            )
+        h = self.input_norm(tokens)
+        # TransformerEncoderLayer 使用 src_key_padding_mask=True 表示 pad。
+        key_padding_mask = None if mask is None else (~mask.bool())
+        for layer in self.layers:
+            h = layer(h, src_key_padding_mask=key_padding_mask)
+        h = self.output_norm(h)
+        # 残差：把 fusion trunk 定位为适配/重排而非从零重建，避免破坏 world-shaped 分布
+        h = h + tokens
+        return h, mask
+
+
 class DynamicsPredictor(nn.Module):
     def __init__(self, args, in_channels, T):
         super().__init__()
@@ -250,7 +316,21 @@ class DynamicsPredictor(nn.Module):
 
         self.register_buffer("_grid_size", torch.tensor([args.grid_size]), persistent=False)
 
-    def forward(self, scene_coord0, scene_feat0, scene_exists0, robot_coord_seq, robot_feat, robot_exists, normalize_fn=None, unnormalize_fn=None, training=True):
+    def forward(
+        self,
+        scene_coord0,
+        scene_feat0,
+        scene_exists0,
+        robot_coord_seq,
+        robot_feat,
+        robot_exists,
+        normalize_fn=None,
+        unnormalize_fn=None,
+        training=True,
+        return_padded_scene_feat=False,
+        return_padded_scene_feat_stats=False,
+    ):
+        """Dynamics predictor forward with optional P1-A diagnostics (#12)."""
         B, Ns, _ = scene_coord0.shape
         T, Nr = robot_coord_seq.shape[1:3]
         device = scene_coord0.device
@@ -322,6 +402,35 @@ class DynamicsPredictor(nn.Module):
             robot_modulated = robot_global_summary * self.robot_film_gamma + self.robot_film_beta
             padded_scene_feat = scene_feat_output + skip_modulated + robot_modulated
 
+            # ------------------------------------------------------------------
+            # P1-A §5.1 / todo #12: optional padded_scene_feat diagnostics.
+            # padded_scene_feat is the world-shaped representation just before
+            # dynamics_head / log_var_head. Track its numerical health alongside
+            # fusion_trunk norms already logged in BaseModel._maybe_run_action_head.
+            #
+            # CRITICAL causality guarantee (P1-A §4.1): all diagnostics use a
+            # .detach() copy and NEVER flow back into any action-side compute.
+            # ------------------------------------------------------------------
+            _psf = padded_scene_feat.detach().float()
+            if scene_exists0 is not None:
+                _valid_mask = scene_exists0.bool().unsqueeze(-1)  # (B,Ns,1)
+                if _valid_mask.any():
+                    _psf_valid = torch.masked_select(_psf, _valid_mask)
+                else:
+                    _psf_valid = _psf.reshape(-1)
+            else:
+                _psf_valid = _psf.reshape(-1)
+            _psf_stats = None
+            if return_padded_scene_feat_stats:
+                _psf_norms = _psf.norm(dim=-1)  # (B,Ns)
+                _psf_stats = {
+                    "mean": _psf_valid.mean().item() if _psf_valid.numel() > 0 else 0.0,
+                    "std": _psf_valid.std(unbiased=False).item() if _psf_valid.numel() > 1 else 0.0,
+                    "norm_mean": _psf_norms.mean().item(),
+                    "norm_std": _psf_norms.std(unbiased=False).item() if _psf_norms.numel() > 1 else 0.0,
+                    "abs_max": _psf.abs().max().item() if _psf.numel() > 0 else 0.0,
+                }
+
             # dynamics head - now only for T-1 steps
             dynamics_head_output = self.dynamics_head(padded_scene_feat)  # (B,Ns,3*(T-1))
             dynamics_partial = dynamics_head_output.view(B, Ns, self.T-1, 3)  # (B,Ns,T-1,3)
@@ -340,6 +449,11 @@ class DynamicsPredictor(nn.Module):
             log_var = torch.cat([zeros_first_var, log_var_partial], dim=1)  # (B,T,Ns,1)
 
             outputs = {"pred": dynamics, "log_var": log_var}
+            if return_padded_scene_feat:
+                outputs["padded_scene_feat"] = padded_scene_feat  # (B,Ns,C)
+            if return_padded_scene_feat_stats and _psf_stats is not None:
+                for _k, _v in _psf_stats.items():
+                    outputs[f"padded_scene_feat/{_k}"] = _v
 
         return outputs
 
@@ -400,6 +514,24 @@ class BaseModel(nn.Module):
                 )
             else:
                 raise ValueError(f"Unsupported action_target: {self.action_target}")
+            ft_num_layers = int(getattr(args, "fusion_trunk_num_layers", 3))
+            ft_num_heads = int(getattr(args, "fusion_trunk_num_heads", 8))
+            if ft_num_layers < 1:
+                raise ValueError(
+                    f"--fusion_trunk_num_layers must be >= 1, got {ft_num_layers}"
+                )
+            if self.channels % ft_num_heads != 0:
+                raise ValueError(
+                    f"predictor_dim ({self.channels}) must be divisible by "
+                    f"--fusion_trunk_num_heads ({ft_num_heads})"
+                )
+            self.fusion_trunk = FusionTrunk(
+                channels=self.channels,
+                num_layers=ft_num_layers,
+                num_heads=ft_num_heads,
+                dropout=float(getattr(args, "fusion_trunk_dropout", 0.1)),
+            )
+
             self.action_head = FlowMatchingActionHead(
                 condition_dim=self.channels,
                 action_dim=int(getattr(args, "action_dim", 7)),
@@ -427,6 +559,8 @@ class BaseModel(nn.Module):
         self.consecutive_nan_outputs_count = 0
 
     def _pointworld_backbone_modules(self):
+        # 注意：fusion_trunk / action_head / goal_encoder 属于 action 侧，
+        # 不在 PointWorld backbone 范围内，不会被 freeze_pointworld_backbone 冻结。
         return [
             self.scene_feature_encoder,
             self.robot_proj,
@@ -442,6 +576,8 @@ class BaseModel(nn.Module):
             else:
                 module.requires_grad_(False)
                 module.eval()
+        if getattr(self, "fusion_trunk", None) is not None:
+            self.fusion_trunk.requires_grad_(True)
         if self.action_head is not None:
             self.action_head.requires_grad_(True)
         if self.goal_encoder is not None:
@@ -580,6 +716,22 @@ class BaseModel(nn.Module):
             robot_feat,
             robot_exists,
         )
+
+        # --- P1-A 必做：condition tokens 必须先过 action-only fusion trunk ---
+        # 设计意图（§5.1 / §8.2）：
+        #   1) scene_feat0 / robot_feat0 会被共享 encoder 上的 L_world 梯度塑形，
+        #      分布偏向 world-friendly；fusion_trunk 负责把它们重排为 control-friendly。
+        #   2) 承担 scene / robot(t0) / goal 三类 tokens 的显式融合，
+        #      降低 action_head 同时做 flow-matching 与条件融合的负担。
+        #   3) fusion_trunk 仅由 action loss 更新（和 goal_encoder / action_head 同组），
+        #      不直接接收 L_world 的梯度，构成 action-side 适配+隔离层，训练更稳。
+        # 因果性保障：此处 tokens 完全来自 _build_action_condition_tokens，
+        #   仅包含 scene(t=0)、robot(t=0)、goal 三种 t=0 可得信息，绝无 future 条件。
+        fused_tokens, fused_mask = self.fusion_trunk(condition_tokens, condition_mask)
+        if training:
+            out["fusion_trunk_input_norm"] = condition_tokens.detach().float().norm(dim=-1).mean()
+            out["fusion_trunk_output_norm"] = fused_tokens.detach().float().norm(dim=-1).mean()
+
         out["action_target_type"] = self.action_target
 
         horizon = self.action_head.action_horizon
@@ -589,7 +741,7 @@ class BaseModel(nn.Module):
             action_targets = build_delta_ee_action_targets(data_dict, horizon=horizon)
 
         if action_targets is not None:
-            action_targets = action_targets.to(device=condition_tokens.device, dtype=condition_tokens.dtype)
+            action_targets = action_targets.to(device=fused_tokens.device, dtype=fused_tokens.dtype)
             if self.action_target == "delta_q":
                 normalized_targets = normalize_delta_q_actions(
                     action_targets,
@@ -605,26 +757,38 @@ class BaseModel(nn.Module):
                 )
                 out["delta_ee_action_targets"] = action_targets
             out["normalized_action_targets"] = normalized_targets
-            out["action_loss"] = self.action_head(condition_tokens, condition_mask, normalized_targets)
+            out["action_loss"] = self.action_head(fused_tokens, fused_mask, normalized_targets)
 
+        goal_w = float(getattr(self.args, "goal_loss_weight", 0.0))
+        progress_w = float(getattr(self.args, "progress_loss_weight", 0.0))
+        # P1-A §10 + todo #9: goal/progress rollout is supported for BOTH delta_ee and
+        # delta_q action targets.  Previously the gate was hard-coded to delta_ee only,
+        # which silently dropped goal_progress losses on the recommended delta_q path.
         need_action_rollout_loss = (
             training
-            and self.action_target == "delta_ee"
-            and (
-                float(getattr(self.args, "goal_loss_weight", 0.0)) > 0.0
-                or float(getattr(self.args, "progress_loss_weight", 0.0)) > 0.0
-            )
+            and self.action_target in ("delta_ee", "delta_q")
+            and (goal_w > 0.0 or progress_w > 0.0)
         )
         if need_action_rollout_loss:
-            normalized_actions_for_loss = self.action_head.sample_with_grad(condition_tokens, condition_mask)
+            normalized_actions_for_loss = self.action_head.sample_with_grad(fused_tokens, fused_mask)
             out["normalized_actions_for_loss"] = normalized_actions_for_loss
-            out["delta_ee_actions_for_loss"] = denormalize_delta_ee_actions(
-                normalized_actions_for_loss,
-                self.action_scales,
-            )
+            # Provide a soft model ref hook so _compute_goal_progress_losses can
+            # surface a clearer error when rollout tensors are missing despite
+            # weights being enabled (diagnostics-only, never used for compute).
+            out["__model_ref"] = self
+            if self.action_target == "delta_ee":
+                out["delta_ee_actions_for_loss"] = denormalize_delta_ee_actions(
+                    normalized_actions_for_loss,
+                    self.action_scales,
+                )
+            else:  # delta_q branch
+                out["delta_q_actions_for_loss"] = denormalize_delta_q_actions(
+                    normalized_actions_for_loss,
+                    self.action_q_scales,
+                )
 
         if not training:
-            normalized_actions = self.action_head.sample(condition_tokens, condition_mask)
+            normalized_actions = self.action_head.sample(fused_tokens, fused_mask)
             out["normalized_actions"] = normalized_actions
             if self.action_target == "delta_q":
                 actions = denormalize_delta_q_actions(
@@ -641,21 +805,42 @@ class BaseModel(nn.Module):
             out["actions"] = actions
 
     # ------------------------------------------------------------------ #
-    def forward(self, data_dict, training=True, encoded_scene_feat0=None):
+    def forward(self, data_dict, training=True, encoded_scene_feat0=None, run_world_branch="auto"):
+        """P1-A BaseModel forward (#11: action-only inference switch).
+
+        New optional arg `run_world_branch`:
+            True  → always run dynamics_predictor (identical to legacy behaviour; confidence valid)
+            False → skip world branch entirely → pure action-only inference (~76% params spared)
+            'auto' (default): run world iff training==True or compute_confidence requested.
+
+        Action branch (if enable_action_head) is ALWAYS executed and always causal:
+        it only consumes scene(t=0) / robot(t=0) / goal tokens, never world hidden.
+        """
         for name, tensor in data_dict.items():
             if isinstance(tensor, torch.Tensor):
                 assert torch.isfinite(tensor).all(), f"{name} has NaNs"
         # ------------------------- unpack data ---------------------------- #
-        # unpack data
         scene_coord0 = data_dict["scene_flows"][:, 0]  # (B,Ns,3)
         scene_feat0  = data_dict["scene_features"][:, 0]  # (B,Ns,Ds)
         scene_exists0 = data_dict["scene_exists"][:, 0]  # (B,Ns)
         robot_coord_seq = data_dict["robot_flows"]  # (B,T,Nr,3)
         robot_feat_seq  = data_dict["robot_features"]  # (B,T,Nr,Fr)
         robot_exists = data_dict["robot_exists"]  # (B,T,Nr)
-        # shapes
         B, Ns, _ = scene_coord0.shape
         _, T, Nr, _ = robot_coord_seq.shape
+
+        # ----- resolve 'auto' mode ----- (P1-A §3 §7 todo #11)
+        compute_confidence = bool(getattr(self.args, "compute_confidence", True))
+        if isinstance(run_world_branch, str):
+            if run_world_branch == "auto":
+                run_world_branch = training or compute_confidence
+            else:
+                raise ValueError(
+                    f"run_world_branch accepts True / False / 'auto'; got string '{run_world_branch}'"
+                )
+        else:
+            run_world_branch = bool(run_world_branch)
+        out = {"_world_branch_ran": run_world_branch}
 
         # ---------------------------- set batch domain indices ---------------------------- #
         batch_domains = data_dict['__domain__']
@@ -667,13 +852,13 @@ class BaseModel(nn.Module):
             [self._domain_to_index[dom] for dom in batch_domains],
             device=self.device, dtype=torch.long
         )
-        
+
         # ---------------------------- scene encoder ---------------------------- #
         if encoded_scene_feat0 is not None:
             scene_feat0 = encoded_scene_feat0
         else:
             scene_feat0 = self.encode_scene_features(data_dict)
-        
+
         # ---------------------------- robot features ---------------------------- #
         robot_feat_seq = self.normalize_robot_features(robot_feat_seq)
         with torch.autocast('cuda', enabled=False):  # TODO: see if this resolves nan issue
@@ -682,20 +867,45 @@ class BaseModel(nn.Module):
             time_emb = time_emb.expand(B, T, Nr, -1)  # (B, T, Nr, C)
             robot_feat = robot_raw + time_emb + self.robot_type_emb.view(1, 1, 1, -1)  # (B, T, Nr, C)
 
-        out = self.dynamics_predictor(
-            scene_coord0, scene_feat0, scene_exists0,
-            robot_coord_seq, robot_feat, robot_exists,
-            normalize_fn=self.normalize,
-            unnormalize_fn=self.unnormalize,
-            training=training
-        )
+        # ---------------------------- world branch (optional, #11) ---------------------------- #
+        # Diagnostics (#12): log padded_scene_feat scalar stats train-only by default.
+        diag_world_stats = bool(training and getattr(self.args, "log_padded_scene_feat_stats", True))
+        if run_world_branch:
+            _world_out = self.dynamics_predictor(
+                scene_coord0, scene_feat0, scene_exists0,
+                robot_coord_seq, robot_feat, robot_exists,
+                normalize_fn=self.normalize,
+                unnormalize_fn=self.unnormalize,
+                training=training,
+                return_padded_scene_feat=False,
+                return_padded_scene_feat_stats=diag_world_stats,
+            )
+            out.update(_world_out)
+            pred_norm = out["pred"]
+            pred = self.unnormalize(pred_norm)  # (B,T,Ns,3)
+            out["scene_relative_norm"] = pred_norm
+            out["scene_relative"] = pred
+            out["scene_flows"] = scene_coord0.unsqueeze(1) + pred  # (B,T,Ns,3)
+        else:
+            # ---- action-only placeholder: fill world outputs with NaN so any downstream
+            # code that checks dict keys / shapes will still work without hard-crashing.
+            # internal_loss_fn already gates world loss by `train_scene_loss and training`;
+            # it will naturally skip world computation when train_scene_loss=false (eval).
+            u_dim = getattr(self.dynamics_predictor, "u_dim", 1)
+            nan_dtype = scene_coord0.dtype
+            nan_dev = scene_coord0.device
+            nan_T = torch.full((B, T, Ns, 3), float("nan"), device=nan_dev, dtype=nan_dtype)
+            nan_logvar = torch.full((B, T, Ns, u_dim), float("nan"), device=nan_dev, dtype=nan_dtype)
+            out["pred"] = nan_T
+            out["log_var"] = nan_logvar
+            out["scene_relative_norm"] = nan_T
+            out["scene_relative"] = nan_T
+            out["scene_flows"] = nan_T
+            out["_world_branch_skipped"] = True
 
-        pred_norm = out["pred"]
-        pred = self.unnormalize(pred_norm)  # (B,T,Ns,3)
-        out["scene_relative_norm"] = pred_norm
-        out["scene_relative"] = pred
-        out["scene_flows"] = scene_coord0.unsqueeze(1) + pred  # (B,T,Ns,3)
-
+        # ---------------------------- action branch (always causal) ---------------------------- #
+        # Action branch is always executed with t=0-only condition tokens. It never reads
+        # world hidden/tokens by construction (P1-A §4.1 §8.2).
         self._maybe_run_action_head(
             out,
             data_dict,
@@ -705,39 +915,39 @@ class BaseModel(nn.Module):
             robot_exists,
             training,
         )
-        
+
         # Check outputs for NaN values with consecutive counting logic
         should_skip_batch, self.consecutive_nan_outputs_count = handle_nan_outputs(
-            out, 
-            self.consecutive_nan_outputs_count, 
+            out,
+            self.consecutive_nan_outputs_count,
             context=f"forward pass (batch size: {B})"
         )
-        
+
         # In distributed training, synchronize the skip decision across all ranks
-        # to prevent NCCL timeout due to ranks being out of sync
         if self.args.distributed:
             import torch.distributed as dist
-            # Convert skip decision to tensor for all_reduce
-            skip_tensor = torch.tensor([1 if should_skip_batch else 0], 
+            skip_tensor = torch.tensor([1 if should_skip_batch else 0],
                                      device=self.device, dtype=torch.int)
-            # Use all_reduce with MAX to ensure if any rank wants to skip, all skip
             dist.all_reduce(skip_tensor, op=dist.ReduceOp.MAX, group=self.cpu_pg)
             should_skip_batch = skip_tensor.item() > 0
-        
-        # Mark whether this output should be skipped due to NaN
+
         out['_has_nan_outputs'] = should_skip_batch
 
-        log_var_vis = out.get("log_var")
-        if log_var_vis is None:
-            raise RuntimeError("Model outputs missing log_var; cannot derive confidence.")
-        log_var_vis = _prepare_log_var_for_confidence(log_var_vis, data_dict["__domain__"])
-        var = torch.exp(log_var_vis)
-        if var.shape[-1] == 1:
-            var_scalar = var.squeeze(-1)
+        # ---------------------------- confidence (#11 backward-compat) ---------------------------- #
+        if run_world_branch:
+            log_var_vis = out.get("log_var")
+            if log_var_vis is None:
+                raise RuntimeError("Model outputs missing log_var; cannot derive confidence.")
+            log_var_vis = _prepare_log_var_for_confidence(log_var_vis, data_dict["__domain__"])
+            var = torch.exp(log_var_vis)
+            var_scalar = var.squeeze(-1) if (var.shape[-1] == 1) else var.mean(dim=-1)
+            conf = 1.0 - (var_scalar - VAR_FLOOR) / max(1e-12, (VAR_CEILING - VAR_FLOOR))
+            out["confidence"] = conf
         else:
-            var_scalar = var.mean(dim=-1)
-        conf = 1.0 - (var_scalar - VAR_FLOOR) / max(1e-12, (VAR_CEILING - VAR_FLOOR))
-        out["confidence"] = conf
+            # Action-only inference: no world log_var → fill confidence ≡ 1 (shape (B,T,Ns)).
+            # Deployers wanting real prediction variance must explicitly set run_world_branch=True.
+            out["confidence"] = torch.ones((B, T, Ns), device=scene_coord0.device, dtype=scene_coord0.dtype)
+            out["_world_branch_skipped_for_confidence"] = True
 
         return out
 
