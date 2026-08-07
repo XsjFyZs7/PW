@@ -5,7 +5,7 @@ DOMAIN="droid"
 DATA_DIR="/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side"
 NORM_STATS_DIR="stats/droid"
 CKPT="/home/models/PointWorld/PointWorld_models/large-droid/model-best.pt"
-EXP_NAME="p1a_smoke_p1a_delta_q_goal_world_$(date +%Y%m%d_%H%M%S)"
+EXP_NAME="p1a_smoke_ablation_world_loss_0_$(date +%Y%m%d_%H%M%S)"
 
 python3 train.py \
   --domains="${DOMAIN}" \
@@ -21,7 +21,7 @@ python3 train.py \
   --action_horizon=10 \
   --action_dim=7 \
   --train_scene_loss=true \
-  --world_loss_weight=0.1 \
+  --world_loss_weight=0.0 \
   --freeze_pointworld_backbone=false \
   --fusion_trunk_num_layers=3 \
   --fusion_trunk_num_heads=8 \
