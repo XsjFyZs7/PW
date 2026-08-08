@@ -1,0 +1,36 @@
+[eval_action.sh] MODE=world_action CKPT=/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt
+[eval_action.sh] CUDA_VISIBLE_DEVICES=5
+[eval_action.sh] Saving raw stdout/stderr to: eval_action_logs/run_eval_smoke1_world_action_mode=world_action_20260808_132414.log
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'repr' attribute with value False was provided to the `Field()` function, which has no effect in the context it was used. 'repr' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'frozen' attribute with value True was provided to the `Field()` function, which has no effect in the context it was used. 'frozen' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+[eval_action] Using eval dir: eval_action_logs/20260808_132422-eval_action-split=test-seed=42-mode=world_action
+[eval_action] Applied checkpoint model_contract for model initialization.
+[eval_action] Building test dataloader ...
+Initialized RobotSampler with 13 movable joints on cpu
+Initialized mesh mappings for 60 meshes
+[droid] test(test) num_shards=9 (data_dir=/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts)
+[test] Total samples across all datasets: 2278
+[test] Total batches needed: 104
+[test] Batches per rank (world_size=1): 104
+[test] Epoch length set to: 104
+/usr/local/lib/python3.10/dist-packages/webdataset/pipeline.py:176: UserWarning: .with_length() only sets the value of __len__ for compatibility with some training environments. It does not change the number of samples in an epoch.
+  warnings.warn(
+[eval_action] Initializing BaseModel ...
+Downloading: "file:///home/wangyuhan/PointWorld/third_party/dinov3/checkpoints/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth" to /root/.cache/torch/hub/checkpoints/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
+  0%|          | 0.00/1.13G [00:00<?, ?B/s] 11%|█▏        | 133M/1.13G [00:00<00:00, 1.39GB/s] 23%|██▎       | 269M/1.13G [00:00<00:00, 1.41GB/s] 35%|███▌      | 406M/1.13G [00:00<00:00, 1.42GB/s] 47%|████▋     | 543M/1.13G [00:00<00:00, 1.43GB/s] 59%|█████▊    | 680M/1.13G [00:00<00:00, 1.43GB/s] 71%|███████   | 817M/1.13G [00:00<00:00, 1.43GB/s] 82%|████████▏ | 954M/1.13G [00:00<00:00, 1.43GB/s] 94%|█████████▍| 1.07G/1.13G [00:00<00:00, 1.43GB/s]100%|██████████| 1.13G/1.13G [00:00<00:00, 1.43GB/s]
+Traceback (most recent call last):
+  File "/home/wangyuhan/PointWorld/eval_action.py", line 573, in <module>
+    main()
+  File "/home/wangyuhan/PointWorld/eval_action.py", line 569, in main
+    evaluate(args)
+  File "/usr/local/lib/python3.10/dist-packages/torch/utils/_contextlib.py", line 116, in decorate_context
+    return func(*args, **kwargs)
+  File "/home/wangyuhan/PointWorld/eval_action.py", line 386, in evaluate
+    model = BaseModel(args, data_info_dict=data_info_dict, rank=0, cpu_pg=None)
+  File "/home/wangyuhan/PointWorld/pointworld/base.py", line 473, in __init__
+    self.scene_feature_encoder = SceneFeatureEncoder(
+  File "/home/wangyuhan/PointWorld/scene_featurizer.py", line 372, in __init__
+    self.scene_raw_feat_proj = nn.Linear(data_info_dict["scene_features_dim"], channels)
+KeyError: 'scene_features_dim'

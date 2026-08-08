@@ -49,6 +49,7 @@ if ! ls -1 "${DINO_HOST_DIR}"/*.pth >/dev/null 2>&1; then
   exit 1
 fi
 DATASETS_PATH="${DATASETS_PATH:-$(readlink -f /home/datasets 2>/dev/null || echo /home/datasets)}"
+RESULTS_PATH="${RESULTS_PATH:-$(readlink -f /home/results 2>/dev/null || echo /home/results)}"
 
 MPPI_HOST_DIR="${MPPI_HOST_DIR:-$(readlink -f /home/wangyuhan/MPPI 2>/dev/null || echo /home/wangyuhan/MPPI)}"
 if [[ ! -d "${MPPI_HOST_DIR}" ]]; then
@@ -77,6 +78,7 @@ docker run -it --rm \
   --mount type=bind,source="${REPO_ROOT}",target="${CONTAINER_REPO}" \
   --mount type=bind,source="${MPPI_HOST_DIR}",target="${MPPI_HOST_DIR}" \
   --mount type=bind,source="${DATASETS_PATH}",target="/home/datasets" \
+  --mount type=bind,source="${RESULTS_PATH}",target="/home/results" \
   --mount type=bind,source="${MODELS_PATH}",target="/home/models" \
   --mount type=bind,source="${DINO_HOST_DIR}",target="${CONTAINER_REPO}/third_party/dinov3/checkpoints",readonly \
   --workdir "${CONTAINER_REPO}" \

@@ -13,10 +13,11 @@
 
 ## 0. 当前默认使用的本地路径（不需要手动修改）
 
-- WDS 数据目录：`/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side`
+- WDS 数据目录（评估默认集，FrankaNav part1~4 train:test=9:1 全局 split）：`/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts`
 - 数据域：`droid`
 - norm stats：`stats/droid`（仓库内 JSON：`/home/wangyuhan/PointWorld/stats/droid/norm_stats.json`）
-- PointWorld 预训练 checkpoint：`/home/models/PointWorld/PointWorld_models/large-droid+behavior/model-best.pt`
+- 训练启动用预训练 checkpoint：`/home/models/PointWorld/PointWorld_models/large-droid+behavior/model-best.pt`
+- 评估默认 ckpt（version1 训练产物）：`/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt`
 - 默认单卡：`CUDA_VISIBLE_DEVICES=5`
 
 ---
@@ -221,7 +222,7 @@ python3 train.py \
 
 ## 4. Track 2：正式基线 Stable Baseline（建议做正式实验时用）
 
-这是推荐作为 P1-A 基线的完整命令，**使用全 8 卡 DDP 训练**，数据来自全局聚合的 franka_part1~4（8:1:1 split）WDS 根目录。核心参数：
+这是推荐作为 P1-A 基线的完整命令，核心参数：
 
 - `goal_conditioned_action=true`
 - `action_target=delta_q`
@@ -229,22 +230,20 @@ python3 train.py \
 - `fusion_trunk_num_layers=3`
 - `lr_action:lr_encoder:lr_world = 10:3:1`
 - `action_warmup_steps=500` → `unfreeze_encoder_after_steps=1500` → `unfreeze_world_after_steps=3000`
-- 训练数据：`/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts/`（全局 train/test/valid + metadata_rank0.json 已生成）
-- 并行方式：`torchrun --nproc_per_node=8`，每卡 batch_size=8，等效总 batch=64
 
 正式实验建议开 wandb online，方便直接看分组 lr、各组 loss、goal distance 曲线。
 
 ```bash
 export WANDB_MODE=online
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export CUDA_VISIBLE_DEVICES=5
 
 DOMAIN="droid"
-DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts"
+DATA_DIR="/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side"
 NORM_STATS_DIR="stats/droid"
 CKPT="/home/models/PointWorld/PointWorld_models/large-droid+behavior/model-best.pt"
-EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_8gpu_$(date +%Y%m%d_%H%M%S)"
+EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_$(date +%Y%m%d_%H%M%S)"
 
-torchrun --standalone --nproc_per_node=8 train.py \
+python3 train.py \
   --domains="${DOMAIN}" \
   --data_dirs="${DATA_DIR}" \
   --norm_stats_path="${NORM_STATS_DIR}" \
@@ -279,10 +278,9 @@ torchrun --standalone --nproc_per_node=8 train.py \
   --log_dir="train_logs"
 ```
 
-如果某张卡显存不够：
-- 先按 **单卡** 调小 `--batch_size` 到 4 或 2（每卡独立减少，总 batch 会同比例缩小）
+如果显存不够：
+- 先降 `--batch_size` 到 4 或 2
 - batch_size 如果调小，可适当调小 `--num_workers`
-- 若只想用部分卡，例如 4 卡：`CUDA_VISIBLE_DEVICES=0,1,2,3` + `--nproc_per_node=4`
 
 ---
 
@@ -384,7 +382,107 @@ python3 train.py \
 
 ---
 
-## 5. 运行后的最小结果检查（判断 P1-A 有没有坏）
+## 6. P1-A 独立评估轨道（eval_action.sh + eval_action.py）
+
+本节对应 Todo#16 的独立脚本：`/home/wangyuhan/PointWorld/eval_action.py` + `eval_action.sh`。它与原 `eval.py / evaluation/tester.py` 是两条独立链路，不要混用：
+- **eval_action.sh**：专注 action/goal/success 指标 + 同 batch `world+action` vs `action-only` 的成对 Δ 诊断（P1-A 专用）。
+- **原 eval.py / tester.py**：继续负责 world 侧 scene-flow EPE、uncertainty/confidence 过滤、viser 可视化等点云质量评估。
+
+### 6.0 eval_action.sh 环境变量速查（对应 `wam_todo.md` 补充表 2 CLI）
+
+| 环境变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `DATA_DIR` | `/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts` | eval 默认走 `RELEASE_EVAL_SPLITS=test`；该目录下需直接存在 `test/*.tar` 与根目录 `metadata_rank*.json`。 |
+| `CKPT` | `/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt` | 待评 ckpt；未训完 smoke 时可回退到预训练 `model-best.pt`。 |
+| `MODE` | `both` | `world_action` = full forward；`action_only` = P1-A 部署路径；`both` = 成对 Δ 诊断。 |
+| `EVAL_NUM_BATCHES` | `50` | smoke 用 10~50；Baseline/消融固定 `-1`（跑满 split）。 |
+| `SUCCESS_Q` | `0.02,0.05` | joint-space success 阈值（rad）≈ 1.15° / 2.87°。 |
+| `SUCCESS_EE_POS` | `0.02,0.05` | EE 位置成功阈值（2cm / 5cm）。 |
+| `SUCCESS_EE_ROT` | `0.05,0.1` | EE 姿态成功阈值（≈2.9° / 5.7°）。 |
+| `WRITE_NPZ` | `false` | 仅 Baseline 开，dump per-sample rollout 便于画 success 曲线。 |
+
+### 6.1 Eval Track 1：训练 Smoke 后立刻跑（建议顺序 6.1.1 → 6.1.2 → 6.1.3）
+
+#### 6.1.1 Smoke-1：`world+action` 健康度（10 batches）
+```bash
+export WANDB_MODE=disabled; export CUDA_VISIBLE_DEVICES=5
+# 评估正式 ckpt 用 version1/model-last.pt；还没训就回退到预训练 large-droid+behavior/model-best.pt
+MODE=world_action EVAL_NUM_BATCHES=10 ACTION_TARGET=delta_q \
+  EXP_NAME=eval_smoke1_world_action \
+  DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts" \
+  CKPT="/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt" \
+  bash eval_action.sh
+```
+- **意义**：先确认 full forward 本身数值健康；过不了说明 world 分支/data/contract 有问题，这时看 action-only 会误判。
+- **关注输出**（查 `eval_action_logs/*/metrics_action.json`）：必含 `action/delta_q_pred_l2_last/mean`、`goal/q_final_err/mean`、`world/epe_mean/mean`、`world/confidence_mean/mean`、`meta/world_ran_rate/mean ≈ 1.0`，全部 `finite`。
+- **失败先查**：norm_stats、data shard 是否一致，ckpt contract 有没有把 fusion_trunk 参数恢复对。
+
+#### 6.1.2 Smoke-2：`action-only` 核心路线（10 batches，P1-A 默认推理路径）
+```bash
+export WANDB_MODE=disabled; export CUDA_VISIBLE_DEVICES=5
+MODE=action_only EVAL_NUM_BATCHES=10 ACTION_TARGET=delta_q \
+  EXP_NAME=eval_smoke2_action_only \
+  DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts" \
+  CKPT="/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt" \
+  bash eval_action.sh
+```
+- **意义**：P1-A 最核心断言——推理期不跑 world 分支也能产出目标驱动动作。这条 fail 等于部署主张不成立。
+- **关注输出**：
+  1. 因果硬底线：`meta/world_ran_rate/mean < 1e-6`；`meta/world_skipped_confidence_rate/mean ≈ 1.0`
+  2. 策略方向性：`goal/q_improvement/mean > 0`（可以小，不能全负）
+  3. 数值稳定：`action/delta_q_pred_l2_last/mean` 不发散、不恒 0
+- **失败先查**：fusion_trunk 是否真应用、`_rollout_terminal_delta_q_joints` 与训练口径是否一致、run_world_branch=False 是否被 confidence 分支偷偷回流。
+
+#### 6.1.3 Smoke-3：`both` 成对诊断（50 batches，最推荐日常跑）
+```bash
+export WANDB_MODE=disabled; export CUDA_VISIBLE_DEVICES=5
+MODE=both EVAL_NUM_BATCHES=50 WRITE_NPZ=false ACTION_TARGET=delta_q \
+  EXP_NAME=eval_smoke3_both_pair \
+  DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts" \
+  CKPT="/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt" \
+  bash eval_action.sh
+```
+- **意义**：同一 batch 两次 forward，直接拿 Δ=ao−wa。这是后续 baseline/ablation 做正式表格的主原型。
+- **关注输出**：除前两条全套键外，必须额外有 `delta_ao_minus_world/goal/q_final_err/diff/mean`、`delta_ao_minus_world/goal/q_success_at_0p02/diff/mean`；直觉上 |Δsuccess| / std_err < 2（即不显著）就算成立。
+
+### 6.2 Eval Track 2：Stable Baseline 正式对照（跑满 test split，用于写实验表）
+```bash
+export WANDB_MODE=disabled; export CUDA_VISIBLE_DEVICES=5
+MODE=both EVAL_NUM_BATCHES=-1 SEED=42 \
+  SUCCESS_Q="0.02,0.05" SUCCESS_EE_POS="0.02,0.05" SUCCESS_EE_ROT="0.05,0.1" \
+  WRITE_NPZ=true ACTION_TARGET=delta_q \
+  EXP_NAME=eval_baseline_p1a_version1_both_fullsplit \
+  DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts" \
+  CKPT="/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt" \
+  bash eval_action.sh
+```
+- **意义**：产出实验汇报用 baseline 行：`w/q_success_0p02`、`ao/q_success_0p02`、`Δsuccess_0p02`、`Δq_final_err`，EE 可选 4 列。
+- **关注输出**：主看 `ao/goal/q_success_at_0p02/mean` 与 Δ；WRITE_NPZ=true 会落 `trajectories_action.npz` 可画 cumulative success。
+
+### 6.3 Eval Track 3：消融对照（与 Baseline 同参数，逐个 ckpt 跑 both）
+```bash
+export WANDB_MODE=disabled; export CUDA_VISIBLE_DEVICES=5
+# 示例：评估另一个 ablation ckpt；将 CKPT 切换为对应版本即可（保持 seed/split/EVAL_NUM_BATCHES=-1 与 Baseline 完全一致）
+MODE=both EVAL_NUM_BATCHES=-1 SEED=42 \
+  SUCCESS_Q="0.02,0.05" SUCCESS_EE_POS="0.02,0.05" SUCCESS_EE_ROT="0.05,0.1" \
+  WRITE_NPZ=false ACTION_TARGET=delta_q \
+  EXP_NAME=eval_ablation_<YOUR_ABLATION_TAG>_both_fullsplit \
+  DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts" \
+  CKPT="/home/results/wangyuhan/pwa_ckpts/<YOUR_ABLATION_VERSION>/model-last.pt" \
+  bash eval_action.sh
+```
+- **意义**：逐个对 λ=0 / λ=0.2 的 ckpt 跑，量化 world regularization 对 **action-only success** 的真实影响：baseline vs w=0 回答“世界正则伤不伤部署路径”；vs w=0.2 回答“更强正则会不会更稳/压死”。
+- **关注输出**：三张表对比 `ao/goal/q_success_at_0p02`、`action/delta_q_pred_l2_last`、Δ 差量，优先看 action-only（因为部署走这条路）。
+
+### 6.4 输出目录约定
+- 主目录：`eval_action_logs/<YYYYMMDD_HHMMSS>-<EXP_NAME>-split=<RELEASE_EVAL_SPLITS>-seed=<SEED>-mode=<MODE>/`
+- 核心指标：`metrics_action.json`（flat key + `{/mean,/std,/std_err,/min,/max,/count}` 六个统计维度）
+- 可选 per-sample：`trajectories_action.npz`（仅 `WRITE_NPZ=true`）
+- shell 日志另外保存：`eval_action_logs/run_<EXP_NAME>_mode=<MODE>_<YYYYMMDD_HHMMSS>.log`
+
+---
+
+## 7. 训练后最小结果检查（判断 P1-A 训练有没有坏）
 
 每次 smoke test 至少检查这些项：
 

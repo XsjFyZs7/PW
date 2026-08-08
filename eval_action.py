@@ -133,8 +133,65 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
       * outputs['_world_branch_ran'], outputs.get('_world_branch_skipped_for_confidence')
     """
     m = {}
-    device = next(iter(outputs.values())).device if outputs else args.device
+    # Resolve compute device robustly: outputs/batch may contain bool/int/float
+    # metadata (e.g. _world_branch_ran) alongside tensors, so do not assume the
+    # first dict value is a torch.Tensor.
+    device: torch.device | None = None
+    if outputs:
+        for v in outputs.values():
+            if isinstance(v, torch.Tensor):
+                device = v.device
+                break
+    if device is None:
+        for v in batch.values():
+            if isinstance(v, torch.Tensor):
+                device = v.device
+                break
+    if device is None:
+        device = torch.device(args.device) if isinstance(args.device, str) else args.device
     dtype = torch.float32
+
+    # Shared value-normalization helpers (must be defined BEFORE any section uses
+    # them). These accept Python scalars / np.ndarrays / torch.Tensors and always
+    # return a tensor on `device` with the requested dtype, or a bool mask tensor
+    # shaped to broadcast cleanly with other per-sample tensors (shape (B,1)).
+    def _as_float_tensor(v, dev=device, dt=dtype):
+        if isinstance(v, torch.Tensor):
+            return v.to(device=dev, dtype=dt)
+        arr = np.asarray(v)
+        if arr.dtype == object:
+            arr = arr.astype(np.float32)
+        return torch.from_numpy(arr).to(device=dev, dtype=dt)
+
+    def _as_bool_mask_tensor(v, dev=device):
+        """Return (B,1) bool tensor usable with other per-sample masks."""
+        if isinstance(v, torch.Tensor):
+            t = v.to(device=dev, dtype=torch.bool)
+        else:
+            arr = np.asarray(v)
+            if arr.dtype == object:
+                arr = arr.astype(bool)
+            t = torch.from_numpy(arr).to(device=dev, dtype=torch.bool)
+        if t.ndim == 0:
+            # scalar/batch-global flag -> broadcast to (1,1)
+            t = t.reshape(1, 1)
+        elif t.ndim == 1:
+            # (B,) mask -> (B,1)
+            t = t.reshape(t.shape[0], 1)
+        return t
+
+    def _any_truthy(v) -> bool:
+        if isinstance(v, torch.Tensor):
+            return bool(v.reshape(-1).any().item()) if v.numel() > 0 else False
+        if isinstance(v, np.ndarray):
+            return bool(v.reshape(-1).any()) if v.size > 0 else False
+        return bool(v)
+
+    def _safe_float_mean(v, dev=device, dt=dtype):
+        if v is None:
+            return None
+        t = _as_float_tensor(v, dev, dt)
+        return float(t.mean().item()) if t.numel() > 0 else None
 
     has_q = "delta_q_actions" in outputs
     has_ee = "delta_ee_actions" in outputs
@@ -277,27 +334,35 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
     # (3) world-side sanity mirror + meta (cheap, always ok to compute)
     # ------------------------------------------------------------
     wbr = outputs.get("_world_branch_ran")
-    if wbr is not None:
-        m["meta/world_ran_rate"] = float(wbr.to(torch.float32).mean().item())
-    if wbr is not None and not bool(wbr.any().item()):
+    wbr_mean = _safe_float_mean(wbr, device, dtype)
+    if wbr_mean is not None:
+        m["meta/world_ran_rate"] = wbr_mean
+
+    wbr_any = _any_truthy(wbr) if wbr is not None else False
+    if (wbr is not None) and (not wbr_any):
         # Action-only path: fill the stronger meta checks.
         skipped = outputs.get("_world_branch_skipped_for_confidence")
-        if skipped is not None:
-            m["meta/world_skipped_confidence_rate"] = float(skipped.to(torch.float32).mean().item())
-        m["meta/world_ran_rate"] = 0.0 if m.get("meta/world_ran_rate", 1.0) < 1e-6 else m["meta/world_ran_rate"]
+        skipped_mean = _safe_float_mean(skipped, device, dtype)
+        if skipped_mean is not None:
+            m["meta/world_skipped_confidence_rate"] = skipped_mean
+        base_rate = m.get("meta/world_ran_rate", 1.0)
+        m["meta/world_ran_rate"] = 0.0 if base_rate < 1e-6 else base_rate
 
     # World-branch sanity mirrors (docs/wam_todo.md L428 expects both epe_mean AND
     # confidence_mean as a lightweight health check before trusting action metrics).
     conf = outputs.get("confidence")
     if conf is not None:
         try:
-            cf = conf.to(torch.float32)
+            cf = _as_float_tensor(conf, device, dtype)
             if cf.numel() > 0:
                 valid = torch.isfinite(cf)
-                if valid.any():
+                # valid.any() works uniformly for any shape; already a bool by here.
+                if bool(valid.reshape(-1).any().item() if isinstance(valid, torch.Tensor) else valid.any()):
                     m["world/confidence_mean"] = float(cf[valid].mean().item())
         except Exception:
             pass
+
+    return m
 
 
 # --------------------------------------------------------------------
@@ -380,7 +445,40 @@ def evaluate(args):
     # ---- init data loader + model ----
     print("[eval_action] Building test dataloader ...")
     dl, dl_info = build_dataloader(args, mode="test", rank=0, world_size=1)
-    data_info_dict = dl_info
+
+    # Infer required data_info_dict dims from checkpoint weights (same strategy as
+    # Trainer.__init__ when inference_only=True). This avoids having to materialize
+    # a sample through the test dataloader just to compute scene_features_dim /
+    # robot_features_dim, and guarantees the dims exactly match the ckpt being
+    # evaluated.
+    ckpt_state = (
+        ckpt_meta.get("model")
+        if isinstance(ckpt_meta, dict)
+        else None
+    )
+    if ckpt_state is None:
+        raise KeyError(
+            "Checkpoint missing 'model' state_dict key. Cannot infer "
+            "scene_features_dim / robot_features_dim for model initialization."
+        )
+    scene_key = "scene_feature_encoder.scene_raw_feat_proj.weight"
+    robot_key = "robot_proj.fc1.weight"
+    if scene_key not in ckpt_state:
+        raise KeyError(f"Checkpoint missing required key '{scene_key}'")
+    if robot_key not in ckpt_state:
+        raise KeyError(f"Checkpoint missing required key '{robot_key}'")
+    scene_features_dim = int(ckpt_state[scene_key].shape[1])
+    robot_features_dim = int(ckpt_state[robot_key].shape[1])
+
+    data_info_dict = dict(dl_info)
+    data_info_dict["scene_features_dim"] = scene_features_dim
+    data_info_dict["robot_features_dim"] = robot_features_dim
+
+    print(
+        "[eval_action] Inferred input dims from checkpoint: "
+        f"scene_features_dim={scene_features_dim}, "
+        f"robot_features_dim={robot_features_dim}"
+    )
 
     print("[eval_action] Initializing BaseModel ...")
     model = BaseModel(args, data_info_dict=data_info_dict, rank=0, cpu_pg=None)

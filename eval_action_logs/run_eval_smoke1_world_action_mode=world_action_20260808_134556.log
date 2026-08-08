@@ -1,0 +1,26 @@
+[eval_action.sh] MODE=world_action CKPT=/home/results/wangyuhan/pwa_ckpts/version1/model-last.pt
+[eval_action.sh] CUDA_VISIBLE_DEVICES=5
+[eval_action.sh] Saving raw stdout/stderr to: eval_action_logs/run_eval_smoke1_world_action_mode=world_action_20260808_134556.log
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'repr' attribute with value False was provided to the `Field()` function, which has no effect in the context it was used. 'repr' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'frozen' attribute with value True was provided to the `Field()` function, which has no effect in the context it was used. 'frozen' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+[eval_action] Using eval dir: eval_action_logs/20260808_134604-eval_action-split=test-seed=42-mode=world_action
+[eval_action] Applied checkpoint model_contract for model initialization.
+[eval_action] Building test dataloader ...
+Initialized RobotSampler with 13 movable joints on cpu
+Initialized mesh mappings for 60 meshes
+[droid] test(test) num_shards=9 (data_dir=/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts)
+[test] Total samples across all datasets: 2278
+[test] Total batches needed: 104
+[test] Batches per rank (world_size=1): 104
+[test] Epoch length set to: 104
+/usr/local/lib/python3.10/dist-packages/webdataset/pipeline.py:176: UserWarning: .with_length() only sets the value of __len__ for compatibility with some training environments. It does not change the number of samples in an epoch.
+  warnings.warn(
+[eval_action] Inferred input dims from checkpoint: scene_features_dim=31, robot_features_dim=16
+[eval_action] Initializing BaseModel ...
+Loading canonical statistics from stats/droid/norm_stats.json
+[eval_action] Loading weights from checkpoint ...
+[2026-08-08 13:46:25] Loading checkpoint from /home/results/wangyuhan/pwa_ckpts/version1/model-last.pt
+eval_action(mode=world_action):   0%|          | 0/10 [00:00<?, ?it/s]eval_action(mode=world_action):  10%|█         | 1/10 [00:16<02:32, 16.90s/it]eval_action(mode=world_action):  20%|██        | 2/10 [00:17<00:59,  7.46s/it]eval_action(mode=world_action):  30%|███       | 3/10 [00:18<00:31,  4.46s/it]eval_action(mode=world_action):  40%|████      | 4/10 [00:19<00:18,  3.05s/it]eval_action(mode=world_action):  50%|█████     | 5/10 [00:20<00:11,  2.26s/it]eval_action(mode=world_action):  60%|██████    | 6/10 [00:21<00:07,  1.79s/it]eval_action(mode=world_action):  70%|███████   | 7/10 [00:22<00:04,  1.49s/it]eval_action(mode=world_action):  80%|████████  | 8/10 [00:23<00:02,  1.29s/it]eval_action(mode=world_action):  90%|█████████ | 9/10 [00:23<00:01,  1.15s/it]eval_action(mode=world_action): 100%|██████████| 10/10 [00:24<00:00,  1.06s/it]eval_action(mode=world_action): 100%|██████████| 10/10 [00:24<00:00,  2.47s/it]
+[eval_action] Metrics saved: eval_action_logs/20260808_134604-eval_action-split=test-seed=42-mode=world_action/metrics_action.json
