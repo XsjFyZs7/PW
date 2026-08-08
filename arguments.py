@@ -252,6 +252,26 @@ def parse_args(skip_command_line=False):
                         help='Disable evaluation visualization even if eval_viz_num > 0.')
     parser.add_argument('--viewer_port', type=int, default=8080,
                         help='Viser viewer port for evaluation visualization.')
+
+    # ----- P1-A Todo #16: standalone action-only eval (eval_action.py / eval_action.sh) -----
+    # These CLI options mirror the design tables in docs/wam_todo.md and keep the same
+    # bool(str) / str2bool convention as the rest of the release parser.
+    parser.add_argument('--eval_action_only_mode', type=str, default='both',
+                        help="eval_action mode: world_action | action_only | both")
+    parser.add_argument('--eval_action_num_batches', type=int, default=-1,
+                        help='Number of batches for action-only eval (-1 = full split).')
+    parser.add_argument('--eval_action_target_space', type=str, default='auto',
+                        help='auto = args.action_target; or force delta_q / delta_ee.')
+    parser.add_argument('--eval_action_success_q_thresh', type=str, default='0.02,0.05',
+                        help='Comma separated joint-space success thresholds (rad).')
+    parser.add_argument('--eval_action_success_ee_pos_thresh', type=str, default='0.02,0.05',
+                        help='Comma separated EE position success thresholds (meters).')
+    parser.add_argument('--eval_action_success_ee_rot_thresh', type=str, default='0.05,0.1',
+                        help='Comma separated EE rotation success thresholds (rad).')
+    parser.add_argument('--eval_action_write_npz', type=str, default='false',
+                        help='Whether to dump per-sample action trajectories as trajectories_action.npz.')
+    parser.add_argument('--eval_action_metrics_prefix', type=str, default='',
+                        help='Optional prefix prepended to metrics_action.json keys.')
     if skip_command_line:
         raw_argv = []
         args = parser.parse_args([])

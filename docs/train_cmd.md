@@ -402,9 +402,9 @@ python3 train.py \
 
 ---
 
-## 6. 每条轨道的最小验收标准
+## 8. 轨道验收标准
 
-### 6.1 Track 1（Smoke）通过标准
+### 8.1 训练 Track 1（Smoke）通过标准
 
 - 每条命令执行结束后 `EXIT_CODE=0`
 - 正确生成 `train_logs/<exp_name>/model-last.pt`
@@ -413,13 +413,23 @@ python3 train.py \
   - `lr_action / lr_encoder / lr_world`
   - `loss_action_weighted / loss_goal_weighted / loss_progress_weighted / loss_world_weighted`
 
-### 6.2 Track 2（Stable Baseline）通过标准
+### 8.2 训练 Track 2（Stable Baseline）通过标准
 
 - 与 Track 1 结构一致，但步数足够长，便于比较 eval / wandb 指标
 - `action loss / goal / progress / world loss` 不出现单调发散（允许抖动）
 - 可作为 Track 3 所有 ablation 的共同参照
 
-### 6.3 Track 3（Ablation）通过标准
+### 8.3 训练 Track 3（Ablation）通过标准
 
 - 与 Track 2.1 baseline 保持 **相同的随机种子、步数、batch schedule、data/ckpt**，仅改变被消融变量（这里就是 `world_loss_weight`）
 - 直接与 Track 2.1 baseline 在 wandb 面板上成对比较即可
+
+### 8.4 Eval 轨道通过标准（Todo#16 独立脚本专用）
+
+- **Smoke-1（world_action）通过标准**：`meta/world_ran_rate/mean ≈ 1.0`；`world/epe_mean/mean`、`world/confidence_mean/mean`、`action/*`、`goal/*` 全部 finite（world 侧先炸时要先修训练，再谈 action-only 断言）。
+- **Smoke-2（action_only）通过标准**：
+  1. 因果硬底线：`meta/world_ran_rate/mean < 1e-6`；`meta/world_skipped_confidence_rate/mean ≈ 1.0`
+  2. 策略方向性：`goal/q_improvement/mean > 0`
+  3. 数值稳定：`action/delta_q_pred_l2_last/mean` 不发散、不恒 0（恒 0 说明 action head 被冻结或梯度断了）
+- **Smoke-3（both 成对）通过标准**：必须真实产出 `delta_ao_minus_world/goal/q_success_at_0p02/diff/mean` 与 `delta_ao_minus_world/goal/q_final_err/diff/mean` 两组 Δ 键；且 `|Δsuccess|` 与 `|Δfinal_err|` **显著小于指标本身波动**（看 `/std_err`，|mean|/std_err < 2 一般视为「action-only 等价于 world+action」，这是 P1-A 宣称成立的最低门槛）。
+- **Baseline / Ablation（full split）通过标准**：除以上三条 smoke 标准外，额外要求同一次对比内 **所有 ckpt 的 seed、SUCCESS 阈值、EVAL_NUM_BATCHES=-1、MODE=both 完全一致**，避免阈值不一致导致 success 不可比。
