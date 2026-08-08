@@ -391,7 +391,52 @@ P1-A 的本质是：训练时继续让 PointWorld 做它擅长的 world modeling
 | 13 | P1 | `training/trainer.py` logging 部分 | 修改：分别记录 `lr_action`、`lr_encoder`、`lr_world` 三个学习率；分别记录 `loss_action_weighted`、`loss_goal_weighted`、`loss_progress_weighted`、`loss_world_weighted` / `loss_world_raw` | 便于快速诊断分组优化是否如预期生效 | 当前只 log `optimizer.param_groups[0]['lr']`，分组后完全不可见；world loss 也需要分别记录加权前后以便调 λ_w | 未开始 |
 | 14 | P1 | `tests/test_pi_action_head.py` | 新增：(1) `FusionTrunk` 形状/掩码测试；(2) delta_q 下 goal/progress loss 的单元测试；(3) 分组学习率 param_groups 构造正确性测试 | 防止核心改动引入回归 | 现有测试覆盖了 action head 本身，但对 fusion trunk、delta_q goal loss、分组 optimizer 均无覆盖 | 未开始 |
 | 15 | P2 | `pointworld/checkpoint_contract.py` 与 `training/checkpointing.py` | 修改：在 checkpoint contract 中登记 fusion_trunk 等新模块名；确保从旧 PointWorld ckpt 加载时能正确 missing_keys，并在 resume 时不报错 | 加载原生预训练权重做 P1-A fine-tune 时平滑 | 当前 contract 未考虑 fusion_trunk，新加模块在 strict=False 时可能被静默跳过但没记录，导致后续复现风险 | 未开始 |
-| 16 | P2 | `evaluation/tester.py` + `eval.py` | 修改：新增 `--eval_action_only` 模式，eval 时同时报告 action-only 指标与 world+action 指标（如 available） | 验证 P1-A 核心宣称：「推理期不跑 world 也能拿到强策略」 | 当前评估路径默认跑完整 forward，无法量化「关闭 world branch 对 action 指标的影响」这一 P1-A 关键诊断 | 未开始 |
+| 16 | P2 | `eval_action.py`（新增） + `eval_action.sh`（新增） | 新增：独立 P1-A 动作/目标评估脚本对，同 batch 同时跑 `world+action` 与 `action-only` 两次 forward，输出成对指标与 Δ 差量（不侵入原有 world-flow 评估管线 `eval.py / evaluation/tester.py`） | 验证 P1-A 核心宣称：「推理期不跑 world 也能拿到强策略」；同时保留 `eval.py` 作为 world-side 点云/不确定性质量评估的专用链路，避免 action 指标与 world confidence 过滤逻辑互相污染 | 旧方案“修改 tester/eval”会把 action-side rollout、joint/EE success-rate 等控制指标，与 `scene_filter_mask / confidence / domain pairs` 这类 world-side 评估细节强耦合，后续维护成本高；独立脚本更符合 P1-A “action-only 部署路径 + world-only 训练期正则”的双轨架构，也便于在部署前单独跑「action-only smoke eval」 | 未开始 |
+
+#### Todo#16 补充表 1：`eval_action.py / eval_action.sh` 文件职责（独立双脚本方案）
+
+| 文件 | 运行入口 | 输入 | 输出 | 负责什么 | 明确不做什么 |
+| --- | --- | --- | --- | --- | --- |
+| `eval_action.py` | `python3 eval_action.py ...` | ① `--model_path` P1-A ckpt；② `--data_dirs` WDS shard；③ `--domains`；④ `--eval_action_only_mode={world_action,action_only,both}`；⑤ goal/action 相关参数（`action_target`, `action_horizon` 等） | `eval_action_logs/<timestamp>-<exp>/metrics_action.json`；可选 `trajectories_action.npz`（per-sample rollout 结果） | ① 复用 `BaseModel.forward(..., run_world_branch=True/False)` 两次 forward 对齐同 batch；② 计算动作保真度 / goal-distance / success-rate / world-branch-skipped 副作用 Δ；③ 成对写 `world+action` vs `action-only` 指标；④ 调用 `parse_args()` 保证 CLI 与 train 侧命名一致 | 不做 world-side scene-flow EPE / moved-static 分解 / confidence mask 过滤 / 可视化（这些留给原 `eval.py + evaluation/tester.py`） |
+| `eval_action.sh` | `bash eval_action.sh` | 环境变量（`DATA_DIR, CKPT, EXP_NAME`） + 固定 P1-A 参数（域、动作空间、lr 模式无需再关心） | 同上；额外把 stdout/stderr 捕获到 `eval_action_logs/.../run.log` | ① 把「本地路径（droid test shard、large-droid+behavior 或 P1-A 新训 ckpt）」封装；② 暴露 `MODE=both` 默认、`action_only/world_action` 快速切换；③ 固定 `WANDB_MODE=disabled` + 单卡，保证离线可重放 | 不新增超参；不承担 resume / 多 DDP 并行（eval_action 初始设计为单卡推理） |
+
+#### Todo#16 补充表 2：`eval_action.py` 推荐 CLI 参数（默认对齐本 repo 既有命名习惯）
+
+| 参数名 | 默认值 | 取值空间 | 作用 |
+| --- | --- | --- | --- |
+| `--eval_action_only_mode` | `both` | `world_action / action_only / both` | `world_action` 等价于原 full forward；`action_only` 强制 `run_world_branch=False`；`both` 在同一 batch 顺序跑两次并输出 Δ |
+| `--eval_action_num_batches` | `-1` | `>=0`（-1 表示跑满 split） | 限制 eval 批数，用于 smoke eval（一般用 10-50 batches 先过） |
+| `--eval_action_target_space` | `auto` | `auto / delta_q / delta_ee` | `auto` 默认取 `args.action_target`；显式指定时可覆盖输出表中 joint vs EE 指标的计算主空间 |
+| `--eval_action_success_q_thresh` | `0.02,0.05` | 逗号分隔 float（单位 rad） | joint-space success 阈值；例如 `0.02` 对应约 1.15°/关节 mean |
+| `--eval_action_success_ee_pos_thresh` | `0.02,0.05` | 逗号分隔 float（单位 m） | EE-space position success 阈值：2cm / 5cm |
+| `--eval_action_success_ee_rot_thresh` | `0.05,0.1` | 逗号分隔 float（单位 rad） | EE-space rotation success 阈值：≈2.9° / 5.7° |
+| `--eval_action_write_npz` | `false` | `true/false` | 是否 dump per-sample `q0/qf/q_goal/ee0/eef/ee_goal`（用于后续画 cumulative success 曲线或人工审查 bad cases） |
+| `--eval_action_metrics_prefix` | `` | string | 给 metrics.json 所有 key 前统一加前缀；用于同一 run 内多次调用不同 mode 不冲突（内部一般自动根据 mode 拼 `w/` `ao/` `delta_ao_minus_world/`，无需手动设） |
+
+#### Todo#16 补充表 3：action-only 阶段推荐指标（与 P1-A 文档条款对齐，全部可在 `run_world_branch=False` 下计算）
+
+| 层级 | 指标 key（在 `metrics_action.json` 中的相对路径） | 计算口径 | 对应 P1-A 宣称 / 条款 | 若退化优先排查方向 |
+| --- | --- | --- | --- | --- |
+| (1) 动作保真 | `ao/action/delta_q_pred_l2` | denormalized `pred_delta_q` vs `build_delta_q_action_targets()`；对 `Da` + 时间 `H_a` 平均 | 验证 action-head / fusion trunk 学到基础映射（不依赖 world branch） | action_target 构建、norm_stats denormalize、`fusion_trunk_num_layers/heads` 是否被正确应用 |
+| (1) 动作保真（chunk 终点） | `ao/action/delta_q_pred_l2_last` | 只取 `h=H_a-1` 这一步的 joint delta L2 均值 | P1-A §10 chunk-control：落地时常用最后一步做闭环重规划，比“全 chunk 平均”更贴近部署 | action_horizon 与数据 `T_joint` 对齐、`chunk_target_step` 选点是否合理 |
+| (1) EE 动作保真（兼容 delta_ee 路线） | `ao/action/delta_ee_pred_xyz_l2` / `ao/action/delta_ee_pred_rot_l2` | xyz 直接 L2；rot 用 `|Δrotvec|` | P1-A §8 兼容旧路线 | EE norm stats、`current_pose/goal_pose` shape（必须 (B,7)） |
+| (2) joint-space goal | `ao/goal/q_start_err`、`ao/goal/q_final_err`、`ao/goal/q_improvement` | `start=||q0-q_goal||_2`、`final=||qf_hat-q_goal||_2`、`improve=start-final` | P1-A §3 “推理期不跑 world 也能拿到强策略”的主证据：goal-conditioned 下 action-only rollout 是否确实朝目标逼近 | `_rollout_terminal_delta_q_joints` 是否与训练 loss 口径一致、`q_goal=joints[:,chunk_target_step,:]` 是否符合任务 |
+| (2) joint-space success | `ao/goal/q_success_at_0p02`、`ao/goal/q_success_at_0p05` | `1(q_final_err <= thresh)` 的 batch 平均 | 最终汇报用的可二值化主指标（配合 EE 指标双保险） | 同上 + success 阈值是否过严 / 任务本身是否可达 |
+| (2) EE-space goal（delta_ee 或 fallback） | `ao/goal/ee_final_pos_dist`、`ao/goal/ee_success_pos_0p02`、`ao/goal/ee_success_rot_0p05`、`ao/goal/ee_pos_improvement` | rollout `delta_ee_actions` 得到 `ee_hat_final`，再跟 `goal_gripper_pose` 比较 | P1-A §4.2/9 “不闭环 A_pred 仍可用 goal 做监督”的最终落地证明 | `right_gripper_pose[:,0]` 是否真为起始 pose、`goal_gripper_pose` 是否 (B,7) 无时间维残留 |
+| (3) world-branch 副作用 Δ（`both` 模式必出，其他模式可选） | `delta_ao_minus_world/goal/q_final_err_diff`、`delta_ao_minus_world/goal/q_success_at_0p02_diff` | `metric_ao - metric_world_action`（负号表示 action-only 比 full 更好，正号更差） | 直接量化“关闭 world branch 对策略指标到底影响多少”，验证 P1-A §3/§12 的核心宣称 | 若 diff 明显正向（>2σ）：检查 action-only 是否真的 `run_world_branch=False`；检查 fused_tokens 是否被 world-hidden 非法回流 |
+| (3) meta 自检 | `meta/ao_world_ran_rate`、`meta/ao_world_skipped_confidence_rate` | `ao` forward 中 `_world_branch_ran.mean()` / `_world_branch_skipped_for_confidence.mean()` | 防止实现 bug：action-only 仍偷偷跑了 world（P1-A §4.1 causality 底线）；或确认 confidence fallback 是否按预期走了“全 1 填充” | 若 `ao_world_ran_rate > 1e-6`：说明 `run_world_branch=False` 没贯穿 `confidence`/`log_var` 分支，需回查 `base.py:forward` |
+| (3) world 一致性（仅 world+action 分支填充） | `w/world/epe_mean`、`w/world/confidence_mean` | 原 world 指标的“轻量镜像”，不需要 scene_filter_mask 过滤，只作为本次 eval 是否健康的 sanity check | 保证 `both` 模式下 full forward 本身仍处在合理数值区间；如果 `epe_mean` 爆炸则 action 指标也不可信 | norm_stats、`compute_confidence` 开关、点云 `scene_exists` 掩码是否对齐 |
+
+#### Todo#16 补充表 4：最小验收命令（对应本仓库本地路径，可直接抄进 `eval_action.sh` 模板）
+
+| 验收场景 | eval_action.sh 内部执行命令（核心片段） | 预期 `metrics_action.json` 中必须出现的键 | 通过标准（建议） |
+| --- | --- | --- | --- |
+| Smoke-1：`world+action` 健康度快速过 | `python3 eval_action.py --eval_action_only_mode=world_action --domains=droid --data_dirs=/home/datasets/FrankaNav/Tests/droid_wds_ep_00152_back_side --model_path=/home/models/PointWorld/PointWorld_models/large-droid/model-best.pt --enable_action_head=true --goal_conditioned_action=true --action_target=delta_q --eval_action_num_batches=10` | `w/action/delta_q_pred_l2_last`、`w/goal/q_final_err`、`w/world/epe_mean` | (1) 所有值 finite；(2) `delta_q_pred_l2_last` 不离谱（通常在 1e-3 ~ 1e-1 rad 量级均属初训正常） |
+| Smoke-2：`action-only` 核心路线（P1-A 默认推理路径） | 同上，把 `--eval_action_only_mode=action_only` | `ao/action/delta_q_pred_l2_last`、`ao/goal/q_start_err`、`ao/goal/q_final_err`、`ao/goal/q_success_at_0p02`、`meta/ao_world_ran_rate` | (1) `ao_world_ran_rate < 1e-6`；(2) `q_improvement > 0`（至少在统计均值上朝目标走）；(3) 无 NaN |
+| Smoke-3：`both`（最推荐做正式诊断） | `python3 eval_action.py --eval_action_only_mode=both --eval_action_num_batches=50 --eval_action_write_npz=false ...（其余同 Smoke-1）` | 除 w/ + ao/ 全套外，额外必须有 `delta_ao_minus_world/goal/q_final_err_diff`、`delta_ao_minus_world/goal/q_success_at_0p02_diff` | (1) `|q_final_err_diff|` 与 `|q_success_diff|` 显著小于指标本身波动（可通过 std_err 判断）；(2) 如果 diff 呈现“action-only ≈ world+action 甚至略胜（更稳）”，则 P1-A 核心宣称在本数据上成立 |
+| 正式 Baseline（对照 P1-A 新训 vs 旧 ckpt） | `MODE=both && EVAL_NUM_BATCHES=-1 && MODEL_PATH=train_logs/<p1a_exp>/model-last.pt` | 全部三层指标 + Δ | 最终写进 P1-A 实验表格的 4 列：`w/q_success`、`ao/q_success`、`Δsuccess`、`Δfinal_err`（如有 EE 指标再补 EE 对应 4 列） |
+
+> Todo#16 与第 11 条（推理期 `run_world_branch` 开关）是强依赖：**只有先在 `BaseModel.forward` 中落地 `run_world_branch=True/False/both` 语义与 `_world_branch_ran / _world_branch_skipped_for_confidence` 标记（即完成第 11 条），eval_action.py 的“成对两次 forward + meta 自检”才能拿到干净信号。**
 
 ### 15.1 依赖关系（建议实施顺序）
 
@@ -402,7 +447,8 @@ P1-A 的本质是：训练时继续让 PointWorld 做它擅长的 world modeling
                                                           ↗
 第 8-10 步（delta_q goal/progress）
 
-第 11-12 步 / 15-16 步（推理开关、诊断、ckpt 合约、eval 模式）可并行穿插
+第 11 步（推理开关 run_world_branch） → 第 16 步（eval_action.py + eval_action.sh 独立评估）
+第 12 步 / 第 15 步（诊断、ckpt 合约）与其他 P2 项可并行穿插
 ```
 
 ### 15.2 里程碑式实施闭环（先站稳 P1-A 再精调）
