@@ -350,8 +350,17 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
 
     # World-branch sanity mirrors (docs/wam_todo.md L428 expects both epe_mean AND
     # confidence_mean as a lightweight health check before trusting action metrics).
+    #
+    # IMPORTANT gate: BaseModel.forward deliberately fills confidence ≡ 1.0 when
+    # run_world_branch=False (pointworld/base.py:946-950) for backward compatibility
+    # with legacy downstream readers. That constant is NOT a real world-branch
+    # confidence value, so we must skip writing world/confidence_mean in the
+    # action-only path — otherwise a future analyst could misinterpret "ao has
+    # confidence=1.0" as "ao still runs part of the world forward pass".
+    # Use the already-computed wbr_any flag (L341 above) which is strictly derived
+    # from outputs["_world_branch_ran"] set on base.py:843.
     conf = outputs.get("confidence")
-    if conf is not None:
+    if conf is not None and wbr_any:
         try:
             cf = _as_float_tensor(conf, device, dtype)
             if cf.numel() > 0:
@@ -560,8 +569,11 @@ def evaluate(args):
                     per[f"loss/{k}"] = float(v)
 
             # Friendly world sanity mirror (if available) for the 'w/' prefix.
-            if which == "wa" and "loss/scene/loss" in per:
-                per["world/epe_mean"] = float(per.get("loss/scene/loss", 0.0))
+            if which == "wa":
+                for _epe_key in ("loss/scene/loss", "loss/scene_loss_raw", "loss/world_loss_raw"):
+                    if _epe_key in per:
+                        per["world/epe_mean"] = float(per[_epe_key])
+                        break
 
             for k, v in per.items():
                 stat[prefix + k].update(v, weight)
