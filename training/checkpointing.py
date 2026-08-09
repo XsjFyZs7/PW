@@ -34,12 +34,12 @@ def save_checkpoint_now(trainer, adjusted_batch_count, log_dict=None):
         dist.barrier()
     if trainer.rank == 0:
         _print("Saving checkpoint")
-        save_checkpoint(trainer, log_dict or {})
+        save_checkpoint(trainer, log_dict or {}, adjusted_batch_count=adjusted_batch_count)
     if trainer.args.distributed:
         dist.barrier()
 
 
-def save_checkpoint(trainer, log_dict=None):
+def save_checkpoint(trainer, log_dict=None, adjusted_batch_count=0):
     if trainer.rank != 0:
         return
 
@@ -52,11 +52,24 @@ def save_checkpoint(trainer, log_dict=None):
         "batch_count": trainer.batch_count,
         "epoch_count": trainer.epoch_count,
         "sample_count": trainer.sample_count,
+        "adjusted_batch_count": int(adjusted_batch_count),
     }
     attach_checkpoint_contract(save_dict, args=trainer.args, context="training save checkpoint")
 
+    # 始终写 model-last.pt（向后兼容 eval_wam.sh / train.sh 所有默认 CKPT 路径）
     final_local_path = os.path.join(trainer.save_dir, "model-last.pt")
     torch.save(save_dict, final_local_path)
+
+    # 额外写 1 份 model-step-{N}.pt（永不覆盖，中间锚点），供事后选 best ckpt。
+    # 为避免极端小 save_freq（比如 1）导致 ckpt 几千个占满磁盘，这里加一个 keep_every
+    # 硬限制：save_freq >= 100 时才写锚点；save_freq < 100 时每 100 step 写一次。
+    _keep_every = max(100, int(getattr(trainer.args, "save_freq", 500)))
+    if int(adjusted_batch_count) % int(_keep_every) == 0:
+        _step_anchor = os.path.join(
+            trainer.save_dir,
+            f"model-step-{int(adjusted_batch_count)}.pt",
+        )
+        torch.save(save_dict, _step_anchor)
 
     return trainer.save_dir
 

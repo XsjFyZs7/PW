@@ -9,14 +9,14 @@ DOMAIN="droid"
 DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts"
 NORM_STATS_DIR="stats/droid"
 CKPT="/home/models/PointWorld/large-droid/model-best.pt"
-EXP_NAME="p1a_ni50_dqcap0p173_bonoff_goalw0p5_velocity_reg_stepscale_w5_sf100_large_delta_q_8gpu_$(date +%Y%m%d_%H%M%S)"
+EXP_NAME="p1a_ni50_dqcap0p173_bonoff_goalw0p5_velocity_reg_stepscale_w5_mts5000_sf500_ef1000_large_delta_q_8gpu_$(date +%Y%m%d_%H%M%S)"
 
 echo "============================================================"
 echo "[train.sh] 启动参数快照（正则真生效的话 STEP_SCALE_REG_WEIGHT 必须 = 5.0）"
 echo "  EXP_NAME              = $EXP_NAME"
 echo "  action_loss_weight    = 1.0"
-echo "  goal_loss_weight      = 0.1"
-echo "  progress_loss_weight  = 0.3"
+echo "  goal_loss_weight      = 0.5 （final 精确落目标点，R_g/a≈5-10% 梯度占比）"
+echo "  progress_loss_weight  = 1.0 （penalty-only，无 bonus，结构冲突已废弃）"
 echo "  step_scale_reg_weight = $STEP_SCALE_REG_WEIGHT（CLI 同步传了 --step_scale_reg_weight=5.0）"
 echo "============================================================"
 
@@ -46,14 +46,13 @@ torchrun --standalone --nproc_per_node=8 train.py \
   --action_warmup_steps=500 \
   --unfreeze_encoder_after_steps=1500 \
   --unfreeze_world_after_steps=3000 \
-  --max_train_steps=1000 \
-  --save_freq=100 \
-  --eval_freq=500 \
+  --max_train_steps=5000 \
+  --save_freq=500 \
+  --eval_freq=1000 \
   --action_num_inference_steps=50 \
   --action_loss_weight=1.0 \
   --goal_loss_weight=0.5 \
   --progress_loss_weight=1.0 \
-  --progress_bonus_alpha=0.0 \
   --step_scale_reg_weight=5.0 \
   --batch_size=8 \
   --eval_batch_size=4 \

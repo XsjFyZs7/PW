@@ -39,7 +39,7 @@ export WANDB_MODE=disabled CUDA_VISIBLE_DEVICES=5
 # ----------------------------------------------------------------------------
 
 # ========== 每次跑之前改成新实验的 ckpt 路径 ==========
-CKPT="${CKPT:-/home/wangyuhan/PointWorld/train_logs/p1a_ni50_dqcap_bonw0p1_progw0p3_velocity_reg_stepscale_w5_sf100_large_delta_q_goal_w0p1_8gpu_20260809_161451/model-last.pt}"
+CKPT="${CKPT:-/home/wangyuhan/PointWorld/train_logs/p1a_ni50_dqcap0p173_bonoff_goalw0p5_velocity_reg_stepscale_w5_sf100_large_delta_q_8gpu_20260809_173849/model-last.pt}"
 DATA_DIR="${DATA_DIR:-/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts}"
 NORM_STATS_DIR="${NORM_STATS_DIR:-stats/droid}"
 SUCCESS_Q="0.02,0.05"
