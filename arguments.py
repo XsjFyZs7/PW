@@ -199,7 +199,9 @@ def parse_args(skip_command_line=False):
                         help='Weight applied to progress-towards-goal loss.')
     # ----- P1-A: loss weights & world regularization -----
     parser.add_argument('--world_loss_weight', type=float, default=0.1,
-                        help='Lambda_w applied to world/scene loss in L_total (P1-A regularization weight).')
+                        help='Lambda_w for scene/world flow loss (fusion-trunk regularization).')
+    parser.add_argument('--step_scale_reg_weight', type=float, default=5.0,
+                        help='Lambda for horizon-aware step-scale regularization. Set 0 to disable, suggested start [2,10].')
     # ----- P1-A: fusion trunk (action-only adapter) -----
     parser.add_argument('--fusion_trunk_num_layers', type=int, default=3,
                         help='Number of Transformer Encoder layers in the P1-A fusion trunk (recommended 2-4).')
@@ -431,6 +433,8 @@ def parse_args(skip_command_line=False):
         raise ValueError(f"--goal_loss_weight must be >= 0, got {args.goal_loss_weight}")
     if args.progress_loss_weight < 0:
         raise ValueError(f"--progress_loss_weight must be >= 0, got {args.progress_loss_weight}")
+    if args.step_scale_reg_weight < 0:
+        raise ValueError(f"--step_scale_reg_weight must be >= 0, got {args.step_scale_reg_weight}")
 
     # ----- P1-A: loss weight validations -----
     if args.world_loss_weight < 0:

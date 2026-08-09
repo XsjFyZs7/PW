@@ -193,17 +193,122 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
         t = _as_float_tensor(v, dev, dt)
         return float(t.mean().item()) if t.numel() > 0 else None
 
+    # ============================================================================
+    # 🔬 DEBUG_NORM_STATS=1 — P0 全饱和占比排查（questions.md Phase 2-B 第 1 条）
+    # ----------------------------------------------------------------------------
+    # 注意：此代码块必须放在 helper 定义之后（_as_float_tensor 已可调用）。上一轮
+    # 因为位置插错导致 UnboundLocalError。若未来再改插入位置，务必保持在 helper 之后。
+    #
+    # 双保险：优先用 _as_float_tensor（统一 device/dtype），若因极端情况 helper 函数名
+    # 改变（例如将来重构改名），自动 fallback 到内联 numpy→torch 转换，避免崩。
+    # ============================================================================
+    if os.environ.get("DEBUG_NORM_STATS", "").strip() in ("1", "true", "True", "yes"):
+        _joints_raw = batch.get("joint_positions")
+        _dq_pred = outputs.get("delta_q_actions") if isinstance(outputs, dict) else None
+        if _joints_raw is not None and _dq_pred is not None:
+            try:
+                _jt = _as_float_tensor(_joints_raw, device, dtype)
+            except NameError:
+                # Fallback：极端情况下 helper 名字重构了，直接内联转换，保证 debug 代码不崩
+                if isinstance(_joints_raw, torch.Tensor):
+                    _jt = _joints_raw.to(device=device, dtype=dtype)
+                else:
+                    import numpy as _np_debug
+                    _arr = _np_debug.asarray(_joints_raw)
+                    if _arr.dtype == object:
+                        _arr = _arr.astype(_np_debug.float32)
+                    _jt = torch.from_numpy(_arr).to(device=device, dtype=dtype)
+            if _jt.ndim == 3 and _jt.shape[-1] == 7 and _jt.shape[1] >= 2:
+                _Bp, _Tj, _ = _jt.shape
+                _H_debug = int(_dq_pred.shape[1]) if hasattr(_dq_pred, "shape") and len(_dq_pred.shape) >= 2 else 10
+                _max_h = min(_H_debug, _Tj - 1)
+                if _max_h >= 1:
+                    _dq_raw_gt = _jt[:, 1:_max_h + 1] - _jt[:, :_max_h]
+                    # Normalize: / 0.25 (default DeltaQActionScales.q). If you overrode
+                    # this via CLI args during training, change the constant below.
+                    _dq_norm_gt = _dq_raw_gt / 0.25
+                    if _dq_norm_gt.shape[1] < _H_debug:
+                        _pad_h = _H_debug - _dq_norm_gt.shape[1]
+                        _dq_norm_gt = torch.cat(
+                            [_dq_norm_gt, _dq_norm_gt[:, -1:, :].expand(-1, _pad_h, -1)],
+                            dim=1,
+                        )
+                    # Clip: ±1.0, same as normalize_delta_q_actions default clip=1.0.
+                    # Compute sat on the ORIGINAL (unclipped) norm; clipped tensor is only
+                    # kept for reference (equal if saturation == 0).
+                    _abs_mean = float(_dq_norm_gt.abs().mean().item()) if _dq_norm_gt.numel() > 0 else 0.0
+                    _abs_max  = float(_dq_norm_gt.abs().max().item())  if _dq_norm_gt.numel() > 0 else 0.0
+                    _sat_cnt  = int((_dq_norm_gt.abs() >= 0.999).sum().item())
+                    _sat_pct  = 100.0 * _sat_cnt / _dq_norm_gt.numel() if _dq_norm_gt.numel() > 0 else 0.0
+                    print(
+                        f"[DEBUG norm_stats] B={_Bp:>3d}  "
+                        f"GT dq_norm abs.mean={_abs_mean:.5f}  |"
+                        f"clip(>=0.999)|={_sat_pct:>5.2f}%  "
+                        f"abs.max={_abs_max:.4f}",
+                        flush=True,
+                    )
+                    # Emit into metrics so downstream JSON readers can diagnose without
+                    # grepping the raw log stream.
+                    m["_debug/dq_norm_gt_abs_mean"] = float(_abs_mean)
+                    m["_debug/dq_norm_gt_saturation_pct"] = float(_sat_pct)
+                    m["_debug/dq_norm_gt_abs_max"]  = float(_abs_max)
+
     has_q = "delta_q_actions" in outputs
     has_ee = "delta_ee_actions" in outputs
+
+    # ========================================================================
+    # GT-ACTION BINARY-SEARCH DEBUG HOOK (OVERRIDE_Q_ACTION_WITH_GT=1)
+    # ------------------------------------------------------------------------
+    # 【位置说明】本 hook 必须放在「action fidelity 指标计算之前」执行，
+    # 否则 action/delta_q_pred_l2_last 读到的是模型原始预测的 0.65 rad，
+    # 而 goal/q_improvement 读到的是 GT 替换后的 0.015 rad，二者口径错位，
+    # 对照组 A 的 0.643 rad 就是这个顺序 bug 制造的假值。
+    # ========================================================================
+    joints_for_hook = batch.get("joint_positions")
+    _hook_ran_on_q = False
+    if os.environ.get("OVERRIDE_Q_ACTION_WITH_GT", "").strip() in ("1", "true", "True", "yes"):
+        if joints_for_hook is not None and has_q:
+            _jh_t = _as_float_tensor(joints_for_hook, device, dtype)
+            if _jh_t.ndim == 3 and _jh_t.shape[-1] == 7:
+                _Bj, _Tj, _ = _jh_t.shape
+                _Ha = outputs["delta_q_actions"].shape[1]
+                if _Tj >= _Ha + 1:
+                    # 严格对齐训练期 build_delta_q_action_targets() 公式：
+                    #   dq[t] = joints[t+1] - joints[t],  t = 0..H-1
+                    #   dq[H-1] = 最后一帧用 H-2（pad 相同方向，和训练期一致）
+                    _gt_dq = _jh_t.new_zeros((_Bj, _Ha, 7))
+                    _n_forward = min(_Ha, _Tj - 1)
+                    _gt_dq[:, :_n_forward, :] = (
+                        _jh_t[:, 1:_n_forward + 1, :] - _jh_t[:, :_n_forward, :]
+                    )
+                    if _n_forward < _Ha:
+                        _gt_dq[:, _n_forward:, :] = _gt_dq[:, _n_forward - 1 : _n_forward, :]
+                    _cur_pred = outputs["delta_q_actions"].to(device=device, dtype=dtype)
+                    if tuple(_gt_dq.shape) == tuple(_cur_pred.shape):
+                        _gt_dq = _gt_dq.to(device=_cur_pred.device, dtype=_cur_pred.dtype)
+                        # 直接覆写 outputs["delta_q_actions"]，让后面所有指标
+                        # （action fidelity · goal/success · q_improvement）全走 GT 值。
+                        # 这样口径 100% 对齐。
+                        outputs["delta_q_actions"] = _gt_dq
+                        m["_debug/override_q_action_with_gt"] = 1.0
+                        _hook_ran_on_q = True
 
     # ------------------------------------------------------------
     # (1) action fidelity (joint and/or ee)
     # ------------------------------------------------------------
     if has_q:
         pred_q = outputs["delta_q_actions"].to(device=device, dtype=dtype)  # (B,H,7)
-        tgt_q = outputs.get("delta_q_action_targets")
-        if tgt_q is not None:
-            tgt_q = tgt_q.to(device=device, dtype=dtype)
+        if _hook_ran_on_q:
+            # --- 【GT oracle override 口径修正】---
+            # override 之后 pred_q = GT action target，此时 action fidelity 的
+            # tgt_q 应当 = pred_q（否则用旧 tgt（可能是 normalization space 的？）
+            # 算出来的 fidelity 非零完全是假的）。直接强制 tgt_q = pred_q，
+            # 让 l2_last / mae = 0，符合 oracle 语义。
+            tgt_q = pred_q.clone()
+        else:
+            tgt_q = outputs.get("delta_q_action_targets")
+            if tgt_q is not None:
+                tgt_q = tgt_q.to(device=device, dtype=dtype)
             H = min(pred_q.shape[1], tgt_q.shape[1])
             err = (pred_q[:, :H, :] - tgt_q[:, :H, :]).abs() if target_space != "l2" \
                 else (pred_q[:, :H, :] - tgt_q[:, :H, :])
@@ -252,6 +357,57 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
     joints = batch.get("joint_positions")
     goal_gripper = batch.get("goal_gripper_pose")
     right_gripper = batch.get("right_gripper_pose")
+
+    # ========================================================================
+    # GT-ACTION BINARY-SEARCH DEBUG HOOK (OVERRIDE_Q_ACTION_WITH_GT=1)
+    # ------------------------------------------------------------------------
+    # Purpose:
+    #   We want to distinguish whether `goal/q_improvement < 0` comes from
+    #   (a) the evaluation pipeline itself (q_goal definition falls on a
+    #       back-swing frame / rollout bug) — pipeline bug,
+    #   or
+    #   (b) the trained weights producing the wrong gradient direction —
+    #       training-time bug.
+    #
+    #   PointWorld's vanilla pretrained ckpts do NOT include pi_action_head
+    #   parameters (the action head is a local downstream addition), so a
+    #   "model-best vs version1" cross-check cannot be run directly. Instead
+    #   we synthetically construct the *oracle action policy* right here from
+    #   the GT joint trajectory, using the EXACT same formula as the training-
+    #   time target builder `build_delta_q_action_targets()` in
+    #   pointworld/pi_action_head.py:323-344. This oracle cannot possibly be
+    #   "wrong" — it is literally the GT action target the network was asked
+    #   to fit, re-derived from the same raw GT source.
+    #
+    # Outcome table (read Smoke-2 metrics after the hook run):
+    #   ┌───────────────────────────┬────────────────────────────────────────┐
+    #   │ GT hook q_improvement     │ Conclusion & next step                  │
+    #   ├───────────────────────────┼────────────────────────────────────────┤
+    #   │ still ≤ -1 rad (full neg) │ EVAL PIPELINE BUG. The rollout or      │
+    #   │                           │ q_goal frame pick is inconsistent with │
+    #   │                           │ the task direction. Drill into        │
+    #   │                           │ q_goal = joints[:,min(H_a,Tj-1),:]     │
+    #   │                           │ (see data_check_results.md §6.2).     │
+    #   ├───────────────────────────┼────────────────────────────────────────┤
+    #   │ positive (or ≳ -0.1 rad)  │ TRAINING-TIME BUG. The exact same      │
+    #   │                           │ target distribution produces a valid   │
+    #   │                           │ positive improvement when re-derived   │
+    #   │                           │ from GT, so the weight learned the     │
+    #   │                           │ inverse direction. Investigate        │
+    #   │                           │ norm_stats / action_q_scale clipping   │
+    #   │                           │ (data_check_results.md §6.3) or        │
+    #   │                           │ goal-condition token injection         │
+    #   │                           │ (data_check_results.md §6.4).          │
+    #   └───────────────────────────┴────────────────────────────────────────┘
+    #
+    # Activation:
+    #   export OVERRIDE_Q_ACTION_WITH_GT=1
+    #   then re-run Smoke-2 (MODE=action_only, any existing action ckpt).
+    #
+    # Default behaviour:
+    #   Unset / 0 → the hook is a zero-op. Pred_q remains what the model     │
+    #   actually predicted. No metric / runtime change.                      │
+    # ========================================================================
 
     # (2a) joint-space goal / success
     if joints is not None and has_q:
@@ -567,6 +723,19 @@ def evaluate(args):
                         per[f"loss/{k}"] = fv
                 elif isinstance(v, (int, float)) and math.isfinite(float(v)):
                     per[f"loss/{k}"] = float(v)
+
+            # ------------------------------------------------------------
+            # loss/_debug 去前缀镜像：_debug/* 是我们在 losses.py 里加的 P0/P1
+            # 诊断打点（step_scale_reg / norm_stats / goal_token 等）。如果前面
+            # 被写成 loss/_debug/xxx 的话，eval 端的脚本 grep 不到正确的 key。
+            # 这里把它们同时复制一份到根 _debug/ 下，口径统一。
+            # ------------------------------------------------------------
+            _loss_debug_prefix = "loss/_debug/"
+            for k in list(per.keys()):
+                if k.startswith(_loss_debug_prefix):
+                    _new_k = "_debug/" + k[len(_loss_debug_prefix):]
+                    if _new_k not in per:
+                        per[_new_k] = per[k]
 
             # Friendly world sanity mirror (if available) for the 'w/' prefix.
             if which == "wa":

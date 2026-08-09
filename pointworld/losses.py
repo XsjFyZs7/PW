@@ -97,8 +97,8 @@ def _log_scalar_stats(log_dict, prefix: str, values: torch.Tensor, clip: float |
         log_dict[f"{prefix}_clip_ratio"] = (flat.abs() >= (clip - 1e-6)).float().mean().item()
 
 
-def _compute_goal_progress_losses_ee(pred_actions_ee, data_dict):
-    """Original EE-space goal/progress losses, factored out to share with delta_q branch."""
+def _compute_goal_progress_losses_ee(pred_actions_ee, data_dict, outputs=None):
+    # Legacy EE-space goal/progress losses (delta_ee branch); `outputs` kwarg reserved for future diagnostics.
     current_pose = data_dict["right_gripper_pose"][:, 0].to(device=pred_actions_ee.device, dtype=pred_actions_ee.dtype)
     goal_pose = data_dict["goal_gripper_pose"].to(device=pred_actions_ee.device, dtype=pred_actions_ee.dtype)
     if goal_pose.ndim == 3 and goal_pose.shape[1] == 1:
@@ -120,23 +120,8 @@ def _compute_goal_progress_losses_ee(pred_actions_ee, data_dict):
     return goal_loss, progress_loss
 
 
-def _compute_goal_progress_losses_joint(pred_delta_q, data_dict):
-    """P1-A §10 delta_q degradation path: goal/progress defined in joint configuration space.
-
-    We intentionally do NOT pull a full FK chain into losses.py (the FK chain lives in
-    robot_sampler.py in the data pipeline, requires URDF + pytorch_kinematics init, and
-    is too heavy/side-effectful for a pure-tensor loss function).
-
-    Instead we rely on the well-posedness of the offline dataset: each trajectory is a
-    full reach/manipulation motion, so `joint_positions[:, -1]` is the exact GT joint
-    configuration that achieves the goal pose recorded in `goal_gripper_pose`.  We use
-    that terminal joint state as the chunk-level supervision target for delta_q actions.
-
-    If a future caller wants strict EE-space supervision from delta_q, the correct path
-    is: (1) run FK inside BaseModel._maybe_run_action_head via an injected FK chain and
-    (2) store predicted EE poses in `outputs["ee_poses_from_delta_q"]` so that this
-    function can pick them up and fall back to _compute_goal_progress_losses_ee.
-    """
+def _compute_goal_progress_losses_joint(pred_delta_q, data_dict, outputs=None):
+    # Joint-space goal/progress for delta_q rollout; writes per-step diagnostics to outputs dict.
     if pred_delta_q.shape[-1] != 7:
         raise ValueError(
             f"delta_q goal/progress expects pred_delta_q of shape (B,H,7) with "
@@ -204,34 +189,35 @@ def _compute_goal_progress_losses_joint(pred_delta_q, data_dict):
     huber_q = HuberLoss(delta=0.087, reduction="mean")
     goal_joint_loss = huber_q(q_pred_final, q_goal)
 
-    # Progress loss in joint space: compare the predicted chunk-terminal joint
-    # distance-to-goal against the chunk-initial distance-to-goal.
+    # progress: 只罚跑远，不奖跑近（bonus 和逐帧 GT 监督冲突，已废弃）。
     q_start_err = torch.norm(q0 - q_goal, dim=-1, p=2)
     q_end_err = torch.norm(q_pred_final - q_goal, dim=-1, p=2)
-    # relu(end - start) = penalise moving AWAY from goal in joint space.
-    progress_joint_loss = torch.relu(q_end_err - q_start_err).mean()
+    rel = q_end_err - q_start_err
+    progress_joint_loss = torch.relu(rel).mean()
+
+    # 4 个诊断（训练期 P0 打印 + WandB 曲线），直接写 outputs，无 cfg 废话。
+    if isinstance(outputs, dict):
+        outputs["_progress_diag"] = {
+            "progress_start_err_mean": float(q_start_err.detach().mean().item()),
+            "progress_end_err_mean":   float(q_end_err.detach().mean().item()),
+            "progress_rel_mean":       float(rel.detach().mean().item()),
+            "progress_pct_closer":     float((rel < 0.0).float().detach().mean().item() * 100.0),
+        }
 
     return goal_joint_loss, progress_joint_loss
 
 
 def _compute_goal_progress_losses(outputs, data_dict):
-    """Unified goal/progress entry point: EE-space (delta_ee) or joint-space (delta_q).
-
-    Priority for choosing branch:
-        1. delta_ee actions present in outputs → keep legacy EE-space behaviour unchanged.
-        2. else delta_q actions present in outputs → joint-space degradation (P1-A §10).
-        3. else if goal_conditioned_action is active but no rollout tensors present →
-           raise a clear ValueError so mis-configured runs fail fast.
-    """
+    # Goal/progress dispatcher: EE-space (delta_ee) else joint-space (delta_q).
     # Branch 1 – legacy EE-space (preserves exact numerical behaviour)
     pred_ee = outputs.get("delta_ee_actions_for_loss", outputs.get("delta_ee_actions", None))
     if pred_ee is not None:
-        return _compute_goal_progress_losses_ee(pred_ee, data_dict)
+        return _compute_goal_progress_losses_ee(pred_ee, data_dict, outputs=outputs)
 
     # Branch 2 – delta_q joint-space degradation path per P1-A §10.
     pred_dq = outputs.get("delta_q_actions_for_loss", outputs.get("delta_q_actions", None))
     if pred_dq is not None:
-        return _compute_goal_progress_losses_joint(pred_dq, data_dict)
+        return _compute_goal_progress_losses_joint(pred_dq, data_dict, outputs=outputs)
 
     # Branch 3 – neither tensor is available.
     # If caller actually wanted goal/progress (any weight > 0) this is a hard error.
@@ -565,6 +551,7 @@ def internal_loss_fn(
             progress_w = float(getattr(model.args, "progress_loss_weight", 0.0))
             goal_loss_weighted = goal_w * goal_loss_raw
             progress_loss_weighted = progress_w * progress_loss_raw
+
             total_loss = total_loss + goal_loss_weighted + progress_loss_weighted
             log_dict["goal_loss_raw"] = goal_loss_raw.detach().float().item()
             log_dict["goal_loss"] = log_dict["goal_loss_raw"]
@@ -574,6 +561,123 @@ def internal_loss_fn(
             log_dict["progress_loss"] = log_dict["progress_loss_raw"]
             log_dict["progress_loss_weighted"] = progress_loss_weighted.detach().float().item()
             log_dict["progress_loss_weight"] = float(progress_w)
+            # mirror progress diagnostics to log_dict (P0 print + WandB)
+            _pd = outputs.get("_progress_diag", {}) if isinstance(outputs, dict) else {}
+            for _k in ("progress_start_err_mean", "progress_end_err_mean",
+                       "progress_rel_mean", "progress_pct_closer"):
+                if _k in _pd:
+                    try:
+                        log_dict[_k] = float(_pd[_k])
+                    except Exception:
+                        pass
+                    continue
+                log_dict.setdefault(_k, float("nan"))
+            del _pd, _k
+
+    # ------------------------------------------------------------------ #
+    # 方案 B P-1 · Horizon-aware step-scale regularization（打点镜像）
+    #
+    # ⚠️ 重要实现说明（为什么不在这里加正则）：
+    #   最初版本把正则打在 outputs["normalized_actions_for_loss"] 上（Euler 50 步积分
+    #   的最终结果），但 sample_with_grad 是一个 for 循环 50 次的欧拉积分（dt = 1/50），
+    #   反传时 BPTT 通过 `actions = actions + dt * velocity` 每步都乘 dt，50 层就是
+    #   (1/50)^50 ≈ 数值精度下溢到 1e-85 → 正则梯度实际传不到 action_head 权重，
+    #   导致 ckpt 出来的 delta_q_pred_l2_last 和不加正则一模一样（0.65 rad vs 0.65 rad）。
+    #
+    #   真正的正则项现在已经移到 `pi_action_head.FlowMatchingActionHead.forward()`
+    #   的 return 之前直接打在 `pred_velocity` 输出上，梯度直通 velocity_head 最后一层，
+    #   零 BPTT 稀释，λ_reg=5 的梯度贡献和 action_loss 梯度比真的是 5:1。
+    #
+    #   这里只做一件事：把 action_head._last_step_scale_diag（正则末尾写的 step-local
+    #   诊断 dict）镜像到 log_dict，这样 WandB / eval JSON 仍然能看到打点。
+    # ------------------------------------------------------------------ #
+    if getattr(model.args, "enable_action_head", False):
+        _diag = None
+        try:
+            if hasattr(model, "action_head") and hasattr(model.action_head, "_last_step_scale_diag"):
+                _diag = model.action_head._last_step_scale_diag
+        except Exception:
+            _diag = None
+        if _diag is not None and isinstance(_diag, dict) and len(_diag) > 0:
+            log_dict["_debug/step_scale_v_sq_mean/mean"] = float(_diag.get("v_sq_mean", float("nan")))
+            log_dict["_debug/step_scale_penalty/mean"]   = float(_diag.get("penalty",  float("nan")))
+            log_dict["_debug/step_scale_reg_weight/mean"] = float(_diag.get("lambda",   float("nan")))
+            # 保留旧 API key（兼容旧的 eval_wam.sh print_key_metrics grep）
+            # 旧 key 叫 step_scale_l2sq_mean，现在量纲不同了（E[v²] 不是 ||dq||²），所以也写一份，
+            # 但数值含义换成 v_sq_mean（用户看数值大小就能判断：正常应该 ≈ 1.0）
+            log_dict["_debug/step_scale_l2sq_mean/mean"] = log_dict["_debug/step_scale_v_sq_mean/mean"]
+
+    # ------------------------------------------------------------------ #
+    # P0 实验 · 训练期 loss 权重比例诊断（questions.md §1 Phase 2-B0）
+    #   仅 rank 0 + 训练期 + 每 100 step 打印一次，性能开销可忽略。
+    #   目的：定量对比「步级 L_action（per-step delta_q 监督）」的真实梯度贡献 vs
+    #         「终端只看 final 的 L_goal / L_progress」的梯度贡献，若 ratio_g_a > 5
+    #         则实锤根因：final-only 梯度压过步级梯度，导致每步尺度 ×40 膨胀。
+    # ------------------------------------------------------------------ #
+    do_p0_log = False
+    try:
+        import os as _os
+        # --- step counter：用 module-level dict 做闭包自增（不再依赖 model.args.global_step） --
+        global P0_LOSS_COUNTER
+        if "P0_LOSS_COUNTER" not in globals():
+            P0_LOSS_COUNTER = {"step": 0}
+
+        # 训练期标志（outputs['__training'] 显式 True，或 model 自己 .train()）
+        _is_training = bool(outputs.get("__training", False)) or bool(
+            getattr(model, "training", False)
+        )
+
+        if _is_training:
+            P0_LOSS_COUNTER["step"] += 1    # 每调一次训练期 internal_loss_fn 就 +1
+            _gs = int(P0_LOSS_COUNTER["step"])
+            PRINT_EVERY = 100
+
+            if _gs % PRINT_EVERY == 0 or _gs <= 3:
+                # ---- rank 判断双保险：torchrun 环境变量 RANK + td.get_rank() ----
+                _rank_env = int(_os.environ.get("RANK", "0"))
+                try:
+                    import torch.distributed as _td
+                    _td_ok = _td.is_available() and _td.is_initialized()
+                    _rank_td = _td.get_rank() if _td_ok else _rank_env
+                except Exception:
+                    _rank_td = _rank_env
+                _rank = max(_rank_env, _rank_td)   # 任一接口说 rank!=0 就别打
+                do_p0_log = (_rank == 0)
+        del _os
+    except Exception:
+        # 任何异常都静默跳过，P0 是可观测性，绝不阻塞训练
+        do_p0_log = False
+
+    if do_p0_log:
+        import sys as _sys
+        _gs = int(P0_LOSS_COUNTER["step"])
+
+        a_raw  = float(log_dict.get("action_loss_raw",       float("nan")))
+        a_w    = float(log_dict.get("action_loss_weight",    float("nan")))
+        a_wgt  = float(log_dict.get("action_loss_weighted",  float("nan")))
+        g_raw  = float(log_dict.get("goal_loss_raw",         float("nan")))
+        g_w    = float(log_dict.get("goal_loss_weight",      float("nan")))
+        g_wgt  = float(log_dict.get("goal_loss_weighted",    float("nan")))
+        p_raw  = float(log_dict.get("progress_loss_raw",     float("nan")))
+        p_w    = float(log_dict.get("progress_loss_weight",  float("nan")))
+        p_wgt  = float(log_dict.get("progress_loss_weighted", float("nan")))
+        p_rel  = float(log_dict.get("progress_rel_mean",     float("nan")))
+        p_pct  = float(log_dict.get("progress_pct_closer",   float("nan")))
+
+        _eps = 1e-15
+        ratio_g_a     = g_wgt / max(a_wgt, _eps)
+        ratio_p_a     = p_wgt / max(a_wgt, _eps)
+        ratio_raw_g_a = g_raw / max(a_raw, _eps)
+
+        line = (
+            f"[P0 LOSS step={_gs:>6}]  "
+            f"action={a_raw:.4e} ×λ{a_w:.3f}={a_wgt:.4e}  |  "
+            f"goal={g_raw:.4e} ×λ{g_w:.3f}={g_wgt:.4e}  |  "
+            f"prog={p_raw:.4e}(rel={p_rel:+.3e},pct={p_pct:>5.1f}%) ×λ{p_w:.3f}={p_wgt:.4e}  ||  "
+            f"R_g/a={ratio_g_a:>7.2f}  R_p/a={ratio_p_a:>7.2f}  Rraw_g/a={ratio_raw_g_a:>7.2f}"
+        )
+        print(line, flush=True, file=_sys.stderr)
+        del _sys
 
     _append_action_goal_logging_stats(model, outputs, data_dict, log_dict)
 

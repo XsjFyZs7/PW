@@ -3,12 +3,22 @@ export WANDB_MODE=online
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
 export TORCH_DISTRIBUTED_DEBUG=DETAIL
+export STEP_SCALE_REG_WEIGHT=5.0
 
 DOMAIN="droid"
 DATA_DIR="/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts"
 NORM_STATS_DIR="stats/droid"
 CKPT="/home/models/PointWorld/large-droid/model-best.pt"
-EXP_NAME="p1a_stable_baseline_large_delta_q_goal_w0p1_10-3-1_8gpu_$(date +%Y%m%d_%H%M%S)"
+EXP_NAME="p1a_ni50_dqcap0p173_bonoff_goalw0p5_velocity_reg_stepscale_w5_sf100_large_delta_q_8gpu_$(date +%Y%m%d_%H%M%S)"
+
+echo "============================================================"
+echo "[train.sh] 启动参数快照（正则真生效的话 STEP_SCALE_REG_WEIGHT 必须 = 5.0）"
+echo "  EXP_NAME              = $EXP_NAME"
+echo "  action_loss_weight    = 1.0"
+echo "  goal_loss_weight      = 0.1"
+echo "  progress_loss_weight  = 0.3"
+echo "  step_scale_reg_weight = $STEP_SCALE_REG_WEIGHT（CLI 同步传了 --step_scale_reg_weight=5.0）"
+echo "============================================================"
 
 torchrun --standalone --nproc_per_node=8 train.py \
   --domains="${DOMAIN}" \
@@ -36,6 +46,15 @@ torchrun --standalone --nproc_per_node=8 train.py \
   --action_warmup_steps=500 \
   --unfreeze_encoder_after_steps=1500 \
   --unfreeze_world_after_steps=3000 \
+  --max_train_steps=1000 \
+  --save_freq=100 \
+  --eval_freq=500 \
+  --action_num_inference_steps=50 \
+  --action_loss_weight=1.0 \
+  --goal_loss_weight=0.5 \
+  --progress_loss_weight=1.0 \
+  --progress_bonus_alpha=0.0 \
+  --step_scale_reg_weight=5.0 \
   --batch_size=8 \
   --eval_batch_size=4 \
   --num_workers=8 \

@@ -469,9 +469,11 @@ class Trainer:
                             _print(
                                 f"\n[TRAIN] max_train_steps reached before batch "
                                 f"({adjusted_batch_count} >= {max_train_steps}). "
-                                "Stopping train loop gracefully.\n"
+                                "Forcing final checkpoint save, then stopping train loop gracefully.\n"
                             )
                             sys.stdout.flush()
+                        # 强制 save：不管 save_freq 到没到，max step 出口必须落盘 ckpt
+                        self._save_checkpoint_now(adjusted_batch_count, log_dict={})
                         break
 
                 try:
@@ -601,9 +603,11 @@ class Trainer:
                                 _print(
                                     f"\n[TRAIN] max_train_steps reached after optimizer "
                                     f"step ({adjusted_batch_count} >= {max_train_steps}). "
-                                    "Stopping train loop gracefully.\n"
+                                    "Forcing final checkpoint save, then stopping train loop gracefully.\n"
                                 )
                                 sys.stdout.flush()
+                            # 强制 save：max step 出口 + 刚做完 backward/step，这是最应该 save 的锚点
+                            self._save_checkpoint_now(adjusted_batch_count, log_dict=log_dict)
                             break
                 
                 except NaNDetectionError as nan_error:
@@ -726,8 +730,18 @@ class Trainer:
                 tepoch.close()
 
             if max_train_steps > 0 and stopped_by_max_steps:
+                # ---- P1-A 兜底：在 while 跳出前强制 save 一次（和上面 2 处 break 前的 save 冗余，
+                #      避免 DDP rank 同步时某卡 save 被 dist.barrier 提前跳掉） ----
+                adjusted_batch_count = self.curr_run_batch_count // self.world_size
+                if self.rank == 0:
+                    _print(
+                        f"\n[TRAIN] max_train_steps outer-exit → redundant final save "
+                        f"(adjusted_batch_count={adjusted_batch_count})."
+                    )
+                    sys.stdout.flush()
+                self._save_checkpoint_now(adjusted_batch_count, log_dict={})
                 break
-            
+        
         if self.rank == 0:
             _print("\n" + "=" * 80)
             _print("[TRAIN] EXIT train()")

@@ -691,6 +691,96 @@ class BaseModel(nn.Module):
             goal_delta = goal_pose - current_pose
             goal_input = torch.cat([current_pose, goal_pose, goal_delta], dim=-1)
             goal_token = self.goal_encoder(goal_input).unsqueeze(1)
+
+            # ========================================================================
+            # 🔬 DEBUG_GOAL_TOKEN=1 — P1 goal-condition 注入有效性排查
+            #           （questions.md Phase 2-B 第 2 条 / 候选 4）
+            # ------------------------------------------------------------------------
+            # Purpose：
+            #   Phase 1 GT oracle 实验已证明评估管线 100% 正确，根因在训练期。但 GT
+            #   oracle 不依赖 goal 输入（直接看 joints GT），无法区分「权重学反了」vs
+            #   「goal 根本没注入成功（goal_agnostic 行为）」。这里打印 4 个指标：
+            #
+            #     ┌─────────────────────────────────────┬─────────────────────────────────┐
+            #     │ 指标                               │ 命中 goal-agnostic 的信号         │
+            #     ├─────────────────────────────────────┼─────────────────────────────────┤
+            #     │ ① goal_pose[:3] 跨样本均值         │ ≡ const / 全 0 → WDS 侧写入错    │
+            #     │ ② goal_delta[:3] (=|goal-current|) │ ≈ 0 → goal == current，goal 无  │
+            #     │                                    │ 信息量（episode 终点==起点？）    │
+            #     │ ③ goal_token 每个样本平均范数      │ ≈ 0 → goal_encoder 输出恒零       │
+            #     │                                    │ （可能 encoder.weight=NaN/全零初  │
+            #     │                                    │  始化 / 梯度未流 / LR 过大）      │
+            #     │ ④ goal_token 跨样本（batch内）std  │ ≈ 0 → 即使 goal_pose 有变化，编  │
+            #     │   的均值（per-dim std → 平均）     │ 码器输出也一样！ → encoder 饱和   │
+            #     │                                    │  或 goal_input 本身已经是常向量   │
+            #     └─────────────────────────────────────┴─────────────────────────────────┘
+            #
+            # ④ ≈0 是强命中（概率最高的子根因）——只要 batch 内每个样本的 goal_token
+            # 都一样，模型就完全看不到「不同样本有不同 goal」，必然学 goal-agnostic 行为。
+            #
+            # Activation（eval 或 train 都生效）：
+            #   export DEBUG_GOAL_TOKEN=1  bash <train_or_eval>.sh
+            #
+            # Logging cadence：eval 每个 batch（104 batches 可接受）；train 每 100 step
+            #   打一次，避免和 tqdm 进度条刷屏冲突。
+            # ============================================================================
+            import os as _os
+            if _os.environ.get("DEBUG_GOAL_TOKEN", "").strip() in ("1", "true", "True", "yes"):
+                _B = goal_pose.shape[0]
+                _do_log = True
+                # Train 侧减少 spam：每 100 step 打一次（默认 args 有 global_step）
+                if getattr(self.args, "distributed", False):
+                    try:
+                        import torch.distributed as _dist
+                        if _dist.is_initialized() and _dist.get_rank() != 0:
+                            _do_log = False
+                    except Exception:
+                        pass
+                if _do_log:
+                    _step = getattr(self, "global_step", None)
+                    _should = True
+                    if _step is not None:
+                        try:
+                            _si = int(_step)
+                            # train-only (non-eval): throttle to 100 step cadence
+                            _should = (_si % 100 == 0)
+                        except Exception:
+                            _should = True
+                    if _should:
+                        _gp_xyz = goal_pose[:, :3].detach()
+                        _gd_xyz = goal_delta[:, :3].detach()
+                        _gtok = goal_token.detach().squeeze(1)   # (B, D_goal)
+                        _gp_xyz_norm = float(_gp_xyz.norm(dim=-1).mean().cpu().item())
+                        _gd_xyz_norm = float(_gd_xyz.norm(dim=-1).mean().cpu().item())
+                        _gtok_norm = float(_gtok.norm(dim=-1).mean().cpu().item())
+                        # per-dim std across samples -> mean over dims
+                        if _B > 1 and _gtok.numel() > 0:
+                            _gtok_std_per_dim = _gtok.std(dim=0, unbiased=False)  # (D_goal,)
+                            _gtok_batch_std_mean = float(_gtok_std_per_dim.mean().cpu().item())
+                        else:
+                            _gtok_batch_std_mean = float("nan")
+                        _step_tag = f"step={_step}" if _step is not None else "eval"
+                        print(
+                            f"[DEBUG goal_token {_step_tag}] B={_B:>3d}  "
+                            f"|goal_pose_xyz|={_gp_xyz_norm:.5f}  "
+                            f"|goal_delta_xyz|={_gd_xyz_norm:.5f}  "
+                            f"|goal_token|(per-sample avg)={_gtok_norm:.5f}  "
+                            f"goal_token_batch_std(per-dim avg)={_gtok_batch_std_mean:.6f}",
+                            flush=True,
+                        )
+                        # 也写进 data_dict 让 trainer/eval 侧顺手带上（训练时 WandB 会上报）
+                        for _dk, _dv in (
+                            ("_debug/goal_pose_xyz_norm_mean", _gp_xyz_norm),
+                            ("_debug/goal_delta_xyz_norm_mean", _gd_xyz_norm),
+                            ("_debug/goal_token_norm_mean", _gtok_norm),
+                            ("_debug/goal_token_batch_std_mean", _gtok_batch_std_mean),
+                        ):
+                            _tvv = _dv if isinstance(_dv, (int, float)) else float(_dv)
+                            # Stash into data_dict with a known prefix; trainer/eval readers
+                            # that iterate debug keys can pick them up without changes elsewhere.
+                            if isinstance(data_dict, dict):
+                                data_dict[_dk] = _tvv
+
             goal_mask = torch.ones((tokens.shape[0], 1), dtype=torch.bool, device=tokens.device)
             tokens = torch.cat([tokens, goal_token], dim=1)
             mask = torch.cat([mask, goal_mask], dim=1)

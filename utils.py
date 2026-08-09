@@ -365,21 +365,73 @@ def handle_nan_outputs(outputs, consecutive_nan_count, max_consecutive_nans=100,
     Raises:
         NaNDetectionError: If consecutive NaN count exceeds max_consecutive_nans
     """
-    def _has_nan_in_outputs(outputs_dict):
+    # ------------------------------------------------------------------
+    # Action-only world-NaN placeholder exclusion (P1-A §4.1, PointWorld #11):
+    # ------------------------------------------------------------------
+    _WORLD_PLACEHOLDER_KEYS = frozenset({
+        "pred",
+        "log_var",
+        "scene_relative_norm",
+        "scene_relative",
+        "scene_flows",
+    })
+    # Python scalar so we can branch inside the nested recursive walker without
+    # re-reading the dict every level.
+    _world_ran = False
+    _wbr_raw = outputs.get("_world_branch_ran") if isinstance(outputs, dict) else None
+    if _wbr_raw is not None:
+        try:
+            if isinstance(_wbr_raw, torch.Tensor):
+                _world_ran = bool(_wbr_raw.reshape(-1)[0].item())
+            else:
+                _world_ran = bool(_wbr_raw)
+        except Exception:
+            # Be conservative: if we can't read the flag, assume the world ran (do
+            # the strict legacy check; never hide real NaNs silently).
+            _world_ran = True
+
+    def _is_world_placeholder(key_tail: str) -> bool:
+        """Return True if the leaf key is one of the world-only placeholder names.
+
+        The walker recurses into nested dicts/lists and returns paths like
+        "outer.inner[2].leaf". We compare against the very last `.` / `[` token
+        after stripping list subscripts. This keeps the exclusion precise even
+        if tomorrow PointWorld wraps scene_flows inside a nested sub-dict; we
+        never match user keys that merely contain "pred" as a substring.
+        """
+        last = key_tail
+        # Strip trailing list subscripts: "pred[0]" -> "pred"
+        while last.endswith("]"):
+            lb = last.rfind("[")
+            if lb < 0:
+                break
+            last = last[:lb]
+        # Take the rightmost dotted token: "foo.pred" -> "pred"
+        if "." in last:
+            last = last.rsplit(".", 1)[-1]
+        return last in _WORLD_PLACEHOLDER_KEYS
+
+    def _has_nan_in_outputs(outputs_dict, _prefix: str = ""):
         for key, value in outputs_dict.items():
+            full_key = f"{_prefix}.{key}" if _prefix else key
             if isinstance(value, torch.Tensor):
                 if torch.isnan(value).any():
-                    return True, key
+                    # ---- WORLD-PLACEHOLDER EXCLUSION GATE ----------------
+                    if (not _world_ran) and _is_world_placeholder(full_key):
+                        # Expected NaN in action-only path -> ignore.
+                        continue
+                    # ------------------------------------------------------
+                    return True, full_key
             elif isinstance(value, dict):
-                has_nan, nan_key = _has_nan_in_outputs(value)
+                has_nan, nan_key = _has_nan_in_outputs(value, full_key)
                 if has_nan:
-                    return True, f"{key}.{nan_key}"
+                    return True, nan_key
             elif isinstance(value, list):
                 for i, item in enumerate(value):
                     if isinstance(item, dict):
-                        has_nan, nan_key = _has_nan_in_outputs(item)
+                        has_nan, nan_key = _has_nan_in_outputs(item, f"{full_key}[{i}]")
                         if has_nan:
-                            return True, f"{key}[{i}].{nan_key}"
+                            return True, nan_key
         return False, None
 
     has_nan, nan_key = _has_nan_in_outputs(outputs)

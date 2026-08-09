@@ -206,7 +206,71 @@ class FlowMatchingActionHead(nn.Module):
             noisy_actions,
             discrete_t,
         )
-        return F.mse_loss(pred_velocity.float(), target_velocity.float())
+
+        # ================================================================
+        # 方案 B P-1 修复（致命 gate：之前正则打在 sample_with_grad 的 50 步
+        # 欧拉积分结果上 → BPTT 50 步梯度稀释 (dt^50) → 数值精度下溢
+        # 为 0，权重完全不更新 → ckpt 还是旧版 0.65 rad/step）。
+        #
+        #   → 现在直接打在 pred_velocity 输出上（梯度直通
+        #     velocity_head 最后一层，零 BPTT 稀释，λ=5 的梯度贡献
+        #     和 action_loss 比真的是 5:1，立刻生效）。
+        #
+        #   超参：继续复用 arguments.py 里的 --step_scale_reg_weight，
+        #         通过父类 model.args 引用或 os.environ 双保险 fallback。
+        # ================================================================
+        _vloss = F.mse_loss(pred_velocity.float(), target_velocity.float())  # 原 action loss
+
+        # 【正则超参读取】优先级：父 model.args.step_scale_reg_weight（显式注入）
+        # → os.environ STEP_SCALE_REG_WEIGHT（DDP/多进程 fork 时不丢）→ default=5.0
+        _step_reg_lambda: float = 5.0
+        try:
+            import os as _os2
+            _env_v = _os2.environ.get("STEP_SCALE_REG_WEIGHT", "")
+            if _env_v.strip():
+                _step_reg_lambda = float(_env_v.strip())
+            del _os2
+        except Exception:
+            pass
+        # 如果父对象（BaseModel.action_head = self）在注册前能拿到 args 的话：
+        _maybe_model = getattr(self, "_parent_model_ref", None)
+        if _maybe_model is not None and hasattr(_maybe_model, "args"):
+            try:
+                _step_reg_lambda = float(getattr(_maybe_model.args, "step_scale_reg_weight", _step_reg_lambda))
+            except Exception:
+                pass
+
+        if _step_reg_lambda > 0.0:
+            # 在 v-prediction 范式下：
+            #   pred_velocity = actions - noise（期望方差 ≈ 1，noise 主导）
+            #   如果想压 Euler 积分后每步 dq 的 L2² 到 GT 期望值 0.0037，
+            #   直接压 ||pred_velocity||² 的期望 ≈ 常数 N_steps² × 0.0037 × 2
+            #   这里用保守的 relu 软上限 + 小系数防止直接把 v 压到 0 学不出来。
+            _pred_v_sq_norm = pred_velocity.float().pow(2).mean()  # E[v²] ≈ 1 normally
+            # 软上限：E[v²] > 1.1 才罚（留出 10% margin，防止罚正常值）
+            _EXPECTED_V_SQ = 1.1
+            _vel_penalty = torch.relu(_pred_v_sq_norm - _EXPECTED_V_SQ)
+
+            _reg_contrib = _step_reg_lambda * _vel_penalty
+
+            # 把诊断信息挂在 output 上（上层 base.py 里会转存到 outputs dict 给 losses.py 打 log）
+            try:
+                import torch as _tc
+                # 利用 pred_velocity 张量的 .grad_fn 链条上挂临时属性不安全，改为写 self 的 step-local buffer
+                # （注意：DDP 下 self 是共享的，用 detach 的标量 dict 存）
+                if not hasattr(self, "_last_step_scale_diag"):
+                    self._last_step_scale_diag = {}
+                self._last_step_scale_diag["v_sq_mean"]   = float(_pred_v_sq_norm.detach().item())
+                self._last_step_scale_diag["penalty"]    = float(_vel_penalty.detach().item())
+                self._last_step_scale_diag["lambda"]     = float(_step_reg_lambda)
+            except Exception:
+                pass
+
+            # 若 penalty > 0（数值）才真加进 total，避免 0 污染 autograd
+            if float(_vel_penalty.detach().item()) > 0.0:
+                _vloss = _vloss + _reg_contrib
+
+        return _vloss
 
     def _sample_impl(
         self,
@@ -222,6 +286,25 @@ class FlowMatchingActionHead(nn.Module):
             dtype=condition_tokens.dtype,
         )
         dt = 1.0 / float(self.num_inference_steps)
+        # =================================================================
+        # P-2 修复 42× 膨胀硬上限：GT 在归一化空间 (/0.25rad) 下每步 joint-L2²
+        #   ≈ 0.0037 (DEBUG_NORM_STATS 实锤)，对应每步 L2 ≈ sqrt(7*0.0037)=0.161。
+        #   P1 修复：_SAFETY_MARGIN 从 1.2 → 1.075（收紧 10%），version5 让步函数最优
+        #   解每次都顶到 1.2× 硬上限（0.052 rad/步 累积超调 q_final_err=1.65×start），
+        #   收紧到 1.075 让让步函数最优解离开 cap 边界，delta_q_pred_l2_last 回到 0.04~0.045。
+        # =================================================================
+        _GT_EXPECTED_DQ_L2SQ_PER_DIM = 0.0037   # 归一化空间 dq /0.25 rad
+        _SAFETY_MARGIN = 1.075
+        # 按 action_dim=7 直接换算 joint L2 上限：
+        _CAP_PER_DIM_SQ = _SAFETY_MARGIN * _GT_EXPECTED_DQ_L2SQ_PER_DIM
+        _CAP_STEP_L2 = float(
+            torch.sqrt(torch.tensor(_CAP_PER_DIM_SQ * float(self.action_dim),
+                                   device=condition_tokens.device,
+                                   dtype=condition_tokens.dtype)).detach().item()
+        )
+        _n_capped_this = 0
+        _tot = 0
+
         for step in range(self.num_inference_steps):
             t_cont = step / float(self.num_inference_steps)
             discrete_t = int(t_cont * self.num_timestep_buckets)
@@ -233,6 +316,29 @@ class FlowMatchingActionHead(nn.Module):
             )
             velocity = self._predict_velocity(condition_tokens, condition_mask, actions, timesteps)
             actions = actions + dt * velocity
+            # -------- P-2 hard cap (straight-through grad) --------
+            # 注意：这里 actions 当前是 Flow Matching 的 "x(t)"，不是最终 dq；
+            #   它的含义是「在时间 t 位置，对归一化空间 delta_q_actions 的随机近似路径」，
+            #   直接 cap x(t) 的 joint-per-step L2 等价于约束每一步随机路径的伸展幅度，
+            #   在 t=1 时 x(1) 就是归一化 delta_q，所以整段 cap 就是最终 delta_q 的 cap。
+            _per_step_l2 = actions.norm(dim=-1, keepdim=True)    # (B, H, 1)
+            _scale = _CAP_STEP_L2 / torch.clamp(_per_step_l2, min=_CAP_STEP_L2)
+            # 如果 _per_step_l2 ≤ cap，scale=1.0（直通无副作用）；否则 scale<1 按比例缩回
+            actions = actions * _scale
+            # 统计一下这步有多少元素被 cap 了（用于 step-local 打点）
+            with torch.no_grad():
+                _n_capped_this += int((_scale < (1.0 - 1e-6)).sum().item())
+                _tot += int(_per_step_l2.numel())
+
+        # ---------- 把 cap 诊断信息存到 self._last_step_scale_diag（训练期 losses.py 能读） ----------
+        with torch.no_grad():
+            if not hasattr(self, "_last_step_scale_diag"):
+                self._last_step_scale_diag = {}
+            self._last_step_scale_diag["dq_cap_threshold_l2"] = _CAP_STEP_L2
+            self._last_step_scale_diag["dq_n_capped_total"] = float(_n_capped_this)
+            self._last_step_scale_diag["dq_capped_pct"] = (
+                float(_n_capped_this) / float(max(1, _tot)) * 100.0
+            )
         return actions
 
     def sample_with_grad(
