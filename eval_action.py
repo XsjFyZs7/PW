@@ -122,6 +122,163 @@ def _goal_pose_2d(goal_pose):
 # --------------------------------------------------------------------
 # metric computation (per batch)
 # --------------------------------------------------------------------
+# Franka Panda + Robotiq 2F85 解析 FK（delta_q 路径下 SR_POS MISSING 根治）
+# 参考 urdf: assets/franka_description/franka_panda_robotiq_2f85.urdf
+# --------------------------------------------------------------------
+def _axis_angle_to_rotmat(axis, angle, device, dtype):
+    """Rodrigues 公式：单位轴(axis, shape [3]) + 标量 angle → 旋转矩阵 [3,3]。"""
+    axis = axis.to(device=device, dtype=dtype)
+    K = torch.tensor([
+        [0.0, -axis[2], axis[1]],
+        [axis[2], 0.0, -axis[0]],
+        [-axis[1], axis[0], 0.0],
+    ], device=device, dtype=dtype)
+    c = torch.cos(angle); s = torch.sin(angle); ci = 1.0 - c
+    return torch.eye(3, device=device, dtype=dtype) + s * K + ci * (K @ K)
+
+
+def _rpy_to_rotmat(rpy, device, dtype):
+    """URDF 约定 rpy = roll(x)→pitch(y)→yaw(z)，按 Rz(y)*Ry(p)*Rx(r) 组合 → 3x3 矩阵。"""
+    r, p, y = rpy[0], rpy[1], rpy[2]
+    # 每个轴单独算 3x3，相乘顺序 R = Rz(y) @ Ry(p) @ Rx(r)（固定角对应 intrinsic y-p-r = extrinsic r-p-y，正好匹配 URDF <origin rpy>）
+    cR, sR = torch.cos(r), torch.sin(r)
+    Rx = torch.tensor([
+        [1.0, 0.0, 0.0],
+        [0.0, cR, -sR],
+        [0.0, sR, cR],
+    ], device=device, dtype=dtype)
+    cP, sP = torch.cos(p), torch.sin(p)
+    Ry = torch.tensor([
+        [cP, 0.0, sP],
+        [0.0, 1.0, 0.0],
+        [-sP, 0.0, cP],
+    ], device=device, dtype=dtype)
+    cY, sY = torch.cos(y), torch.sin(y)
+    Rz = torch.tensor([
+        [cY, -sY, 0.0],
+        [sY, cY, 0.0],
+        [0.0, 0.0, 1.0],
+    ], device=device, dtype=dtype)
+    return Rz @ Ry @ Rx
+
+
+def _rotmat_to_quat(R):
+    """3x3 旋转矩阵 → 四元数 [x,y,z,w]（和现有 _normalize_quat / _quat_multiply 约定 xyzw 对齐）。
+    数值稳定 Shepperd 法：挑最大对角元开方，避免近奇异时数值崩。"""
+    # R shape 必须 [3,3]
+    m00, m01, m02 = R[0, 0], R[0, 1], R[0, 2]
+    m10, m11, m12 = R[1, 0], R[1, 1], R[1, 2]
+    m20, m21, m22 = R[2, 0], R[2, 1], R[2, 2]
+    trace = m00 + m11 + m22
+    if trace > 0:
+        s = 0.5 / torch.sqrt(trace + 1.0)
+        w = 0.25 / s
+        x = (m21 - m12) * s
+        y = (m02 - m20) * s
+        z = (m10 - m01) * s
+    elif (m00 > m11) and (m00 > m22):
+        s = 2.0 * torch.sqrt(1.0 + m00 - m11 - m22)
+        w = (m21 - m12) / s
+        x = 0.25 * s
+        y = (m01 + m10) / s
+        z = (m02 + m20) / s
+    elif m11 > m22:
+        s = 2.0 * torch.sqrt(1.0 + m11 - m00 - m22)
+        w = (m02 - m20) / s
+        x = (m01 + m10) / s
+        y = 0.25 * s
+        z = (m12 + m21) / s
+    else:
+        s = 2.0 * torch.sqrt(1.0 + m22 - m00 - m11)
+        w = (m10 - m01) / s
+        x = (m02 + m20) / s
+        y = (m12 + m21) / s
+        z = 0.25 * s
+    return torch.stack([x, y, z, w], dim=-1)
+
+
+def _fk_panda_robotiq_gripper_pose(q, device, dtype):
+    """Franka Panda 7DOF 解析 FK：输入 joint angles q（shape [B, 7] rad），
+    输出 robotiq_85_base_link 的 (xyz [B,3], quat [B,4] xyzw)。
+    URDF chain：panda_link0 → j1..j7 → panda_joint8 fixed(+0.107m z) → camera_mount(identity fixed) → gripper_mount fixed rpy=0,0,1.57 yaw。"""
+    B = q.shape[0]
+    pi = math.pi
+    # ====== 关节表：(xyz_m, rpy_rad, axis_3d, is_revolute)  单位：m, rad ======
+    # 顺序严格 franka_panda_robotiq_2f85.urdf 关节顺序
+    joints = [
+        # panda_joint1  R
+        (torch.tensor([0.0, 0.0, 0.333], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint2  R  rpy=-π/2,0,0
+        (torch.tensor([0.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([-pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint3  R  rpy=+π/2,0,0  xyz=0,-0.316,0
+        (torch.tensor([0.0, -0.316, 0.0], device=device, dtype=dtype),
+         torch.tensor([pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint4  R  xyz=+0.0825,0,0  rpy=+π/2,0,0
+        (torch.tensor([0.0825, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint5  R  xyz=-0.0825, 0.384, 0  rpy=-π/2,0,0
+        (torch.tensor([-0.0825, 0.384, 0.0], device=device, dtype=dtype),
+         torch.tensor([-pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint6  R  identity xyz/rpy  rpy=+π/2,0,0
+        (torch.tensor([0.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint7  R  xyz=+0.088,0,0  rpy=+π/2,0,0
+        (torch.tensor([0.088, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([pi / 2.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.0], device=device, dtype=dtype), True),
+        # panda_joint8 fixed xyz=0,0,0.107
+        (torch.tensor([0.0, 0.0, 0.107], device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 0.0], device=device, dtype=dtype),
+         torch.zeros(3, device=device, dtype=dtype), False),
+        # camera_mount_joint fixed identity
+        (torch.zeros(3, device=device, dtype=dtype),
+         torch.zeros(3, device=device, dtype=dtype),
+         torch.zeros(3, device=device, dtype=dtype), False),
+        # gripper_mount_joint fixed rpy=0,0,1.57 yaw
+        (torch.zeros(3, device=device, dtype=dtype),
+         torch.tensor([0.0, 0.0, 1.57], device=device, dtype=dtype),
+         torch.zeros(3, device=device, dtype=dtype), False),
+    ]
+    # 向量化批量 batch dim=B
+    xyz_out = torch.zeros(B, 3, device=device, dtype=dtype)
+    quat_out = torch.zeros(B, 4, device=device, dtype=dtype)
+    for b in range(B):
+        T_R = torch.eye(3, device=device, dtype=dtype)
+        T_t = torch.zeros(3, device=device, dtype=dtype)
+        for j_idx, (t0_rpy_xyz, t1_rpy_rpy, ax, is_R) in enumerate(joints):
+            # 1) 先转 URDF 里 origin 的 rpy（固定旋转）→ R_fixed, t_fixed = xyz
+            R_fix = _rpy_to_rotmat(t1_rpy_rpy, device, dtype)
+            t_fix = t0_rpy_xyz
+            # 2) revolute 关节：绕 joint 轴在 URDF 当前 link 局部坐标系下，URDF 约定 revolute axis 在 child link 局部系下；标准 DH 约定：先 apply origin 固定变换（把 joint frame 放到 origin 位置），再 apply revolute 旋转（绕 origin frame 的 axis 旋转 q）。
+            if is_R:
+                theta = q[b, j_idx]  # j_idx 0..6（7 个 revolute）
+                R_joint = _axis_angle_to_rotmat(ax, theta, device, dtype)
+                # 组合：当前变换 → parent T 先乘 T_joint = [R_fix, t_fix; 0 1] * [R_joint, 0; 0 1] = [R_fix @ R_joint, t_fix]
+                R_this = R_fix @ R_joint
+                t_this = t_fix
+            else:
+                R_this = R_fix
+                t_this = t_fix
+            # 累积：T = T_old * T_this（URDF link 串联）
+            T_R_new = T_R @ R_this
+            T_t_new = T_R @ t_this + T_t
+            T_R, T_t = T_R_new, T_t_new
+        xyz_out[b, :] = T_t
+        quat_out[b, :] = _rotmat_to_quat(T_R)
+    # 归一化 quat（数值误差）
+    quat_out = _normalize_quat(quat_out)
+    return xyz_out, quat_out
+
+
+# --------------------------------------------------------------------
 @torch.no_grad()
 def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg):
     """Return a flat dict[str, float] of per-batch metrics aggregated over B.
@@ -459,8 +616,21 @@ def compute_batch_action_metrics(batch, outputs, args, target_space, success_cfg
                     pred_ee_t = pred_ee
                     final_xyz, final_quat = _rollout_terminal_delta_ee_pose(curr_pose, pred_ee_t)
                 else:
-                    # delta_q path: skip for now (would need FK → keep EE metrics as EE-route only)
-                    final_xyz, final_quat = None, None
+                    # delta_q 路径：用 Franka Panda URDF 解析 FK 把 q0 / qf（rollout 后关节）转 robotiq gripper pose，
+                    # 这样 ee_start_pos_dist / ee_final_pos_dist / ee_success_pos_* 全部能算，不再 MISSING。
+                    _B_local = q0.shape[0]
+                    try:
+                        start_xyz_fk, start_quat_fk = _fk_panda_robotiq_gripper_pose(q0.reshape(_B_local, -1)[:, :7], device, dtype)
+                        final_xyz_fk, final_quat_fk = _fk_panda_robotiq_gripper_pose(qf.reshape(_B_local, -1)[:, :7], device, dtype)
+                        # 把 FK 得到的 start / final 覆盖当前 delta_ee 分支用的 start_xyz / start_quat
+                        curr_xyz = start_xyz_fk
+                        curr_quat = start_quat_fk
+                        final_xyz = final_xyz_fk
+                        final_quat = final_quat_fk
+                    except Exception as _fk_e:
+                        # FK 异常（joint 维度不是 7 或 shape 不对）就保守 fallback 不写 EE 指标（保持原 skip 行为）
+                        final_xyz, final_quat = None, None
+                        print(f"[eval_action.py WARN] delta_q FK fail: {type(_fk_e).__name__}: {_fk_e}; EE metrics skipped for this batch.", flush=True)
 
                 if final_xyz is not None and final_quat is not None:
                     start_pos_d = torch.linalg.norm(curr_xyz - goal_xyz, dim=-1)

@@ -1,0 +1,236 @@
+[eval_action.sh] MODE=action_only CKPT=/home/results/wangyuhan/pwa_ckpts/stage_1/model-step-3000.pt
+[eval_action.sh] CUDA_VISIBLE_DEVICES=5
+[eval_action.sh] Saving raw stdout/stderr to: eval_action_logs/run_smoke2_B_model_step_3000__mode=action_only_20260810_091959.log
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'repr' attribute with value False was provided to the `Field()` function, which has no effect in the context it was used. 'repr' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+/usr/local/lib/python3.10/dist-packages/pydantic/_internal/_generate_schema.py:2274: UnsupportedFieldAttributeWarning: The 'frozen' attribute with value True was provided to the `Field()` function, which has no effect in the context it was used. 'frozen' is field-specific metadata, and can only be attached to a model field using `Annotated` metadata or by assignment. This may have happened because an `Annotated` type alias using the `type` statement was used, or if the `Field()` function was attached to a single member of a union type.
+  warnings.warn(
+[eval_action] Using eval dir: eval_action_logs/20260810_092007-eval_action-split=test-seed=42-mode=action_only
+[eval_action] Applied checkpoint model_contract for model initialization.
+[eval_action] Building test dataloader ...
+Initialized RobotSampler with 13 movable joints on cpu
+Initialized mesh mappings for 60 meshes
+[droid] test(test) num_shards=9 (data_dir=/home/datasets/FrankaNav/Tests/droid/wds_frankanav_allparts)
+[test] Total samples across all datasets: 2278
+[test] Total batches needed: 104
+[test] Batches per rank (world_size=1): 104
+[test] Epoch length set to: 104
+/usr/local/lib/python3.10/dist-packages/webdataset/pipeline.py:176: UserWarning: .with_length() only sets the value of __len__ for compatibility with some training environments. It does not change the number of samples in an epoch.
+  warnings.warn(
+[eval_action] Inferred input dims from checkpoint: scene_features_dim=31, robot_features_dim=16
+[eval_action] Initializing BaseModel ...
+Loading canonical statistics from stats/droid/norm_stats.json
+[eval_action] Loading weights from checkpoint ...
+[2026-08-10 09:20:25] Loading checkpoint from /home/results/wangyuhan/pwa_ckpts/stage_1/model-step-3000.pt
+eval_action(mode=action_only):   0%|          | 0/104 [00:00<?, ?it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21399  |goal_delta_xyz|=0.30497  |goal_token|(per-sample avg)=1.30573  goal_token_batch_std(per-dim avg)=0.010131
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02115  |clip(>=0.999)|= 0.00%  abs.max=0.1641
+eval_action(mode=action_only):   1%|          | 1/104 [00:14<24:37, 14.35s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21030  |goal_delta_xyz|=0.29004  |goal_token|(per-sample avg)=1.30815  goal_token_batch_std(per-dim avg)=0.010688
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02074  |clip(>=0.999)|= 0.00%  abs.max=0.2536
+eval_action(mode=action_only):   2%|▏         | 2/104 [00:14<10:29,  6.17s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12896  |goal_delta_xyz|=0.19301  |goal_token|(per-sample avg)=1.28449  goal_token_batch_std(per-dim avg)=0.007203
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02067  |clip(>=0.999)|= 0.00%  abs.max=0.1918
+eval_action(mode=action_only):   3%|▎         | 3/104 [00:15<05:59,  3.56s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21601  |goal_delta_xyz|=0.21673  |goal_token|(per-sample avg)=1.30439  goal_token_batch_std(per-dim avg)=0.008133
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02389  |clip(>=0.999)|= 0.00%  abs.max=0.2473
+eval_action(mode=action_only):   4%|▍         | 4/104 [00:15<03:53,  2.33s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20772  |goal_delta_xyz|=0.30065  |goal_token|(per-sample avg)=1.30749  goal_token_batch_std(per-dim avg)=0.009419
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02110  |clip(>=0.999)|= 0.00%  abs.max=0.1922
+eval_action(mode=action_only):   5%|▍         | 5/104 [00:16<02:43,  1.65s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21001  |goal_delta_xyz|=0.25690  |goal_token|(per-sample avg)=1.30266  goal_token_batch_std(per-dim avg)=0.011242
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01955  |clip(>=0.999)|= 0.00%  abs.max=0.1880
+eval_action(mode=action_only):   6%|▌         | 6/104 [00:16<02:01,  1.24s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12768  |goal_delta_xyz|=0.23611  |goal_token|(per-sample avg)=1.29155  goal_token_batch_std(per-dim avg)=0.006781
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01880  |clip(>=0.999)|= 0.00%  abs.max=0.2050
+eval_action(mode=action_only):   7%|▋         | 7/104 [00:17<01:35,  1.02it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20936  |goal_delta_xyz|=0.24557  |goal_token|(per-sample avg)=1.30982  goal_token_batch_std(per-dim avg)=0.009221
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02368  |clip(>=0.999)|= 0.00%  abs.max=0.2648
+eval_action(mode=action_only):   8%|▊         | 8/104 [00:17<01:18,  1.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21053  |goal_delta_xyz|=0.30576  |goal_token|(per-sample avg)=1.30812  goal_token_batch_std(per-dim avg)=0.009719
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02199  |clip(>=0.999)|= 0.00%  abs.max=0.2114
+eval_action(mode=action_only):   9%|▊         | 9/104 [00:17<01:06,  1.43it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21906  |goal_delta_xyz|=0.29366  |goal_token|(per-sample avg)=1.30213  goal_token_batch_std(per-dim avg)=0.009986
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01910  |clip(>=0.999)|= 0.00%  abs.max=0.1715
+eval_action(mode=action_only):  10%|▉         | 10/104 [00:18<00:58,  1.60it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.13098  |goal_delta_xyz|=0.20660  |goal_token|(per-sample avg)=1.28725  goal_token_batch_std(per-dim avg)=0.007111
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02512  |clip(>=0.999)|= 0.00%  abs.max=0.1670
+eval_action(mode=action_only):  11%|█         | 11/104 [00:18<00:52,  1.76it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20602  |goal_delta_xyz|=0.22066  |goal_token|(per-sample avg)=1.30059  goal_token_batch_std(per-dim avg)=0.007696
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02220  |clip(>=0.999)|= 0.00%  abs.max=0.2997
+eval_action(mode=action_only):  12%|█▏        | 12/104 [00:19<00:49,  1.87it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21262  |goal_delta_xyz|=0.31888  |goal_token|(per-sample avg)=1.30863  goal_token_batch_std(per-dim avg)=0.009940
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02107  |clip(>=0.999)|= 0.00%  abs.max=0.1886
+eval_action(mode=action_only):  12%|█▎        | 13/104 [00:19<00:46,  1.97it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21209  |goal_delta_xyz|=0.25657  |goal_token|(per-sample avg)=1.29979  goal_token_batch_std(per-dim avg)=0.011117
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02160  |clip(>=0.999)|= 0.00%  abs.max=0.2426
+eval_action(mode=action_only):  13%|█▎        | 14/104 [00:20<00:44,  2.03it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12038  |goal_delta_xyz|=0.23202  |goal_token|(per-sample avg)=1.29695  goal_token_batch_std(per-dim avg)=0.008101
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02756  |clip(>=0.999)|= 0.00%  abs.max=0.1941
+eval_action(mode=action_only):  14%|█▍        | 15/104 [00:20<00:42,  2.08it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21843  |goal_delta_xyz|=0.26933  |goal_token|(per-sample avg)=1.31325  goal_token_batch_std(per-dim avg)=0.008305
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02481  |clip(>=0.999)|= 0.00%  abs.max=0.2564
+eval_action(mode=action_only):  15%|█▌        | 16/104 [00:21<00:41,  2.12it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20241  |goal_delta_xyz|=0.26560  |goal_token|(per-sample avg)=1.29768  goal_token_batch_std(per-dim avg)=0.009018
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02186  |clip(>=0.999)|= 0.00%  abs.max=0.1876
+eval_action(mode=action_only):  16%|█▋        | 17/104 [00:21<00:40,  2.15it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21006  |goal_delta_xyz|=0.28665  |goal_token|(per-sample avg)=1.28854  goal_token_batch_std(per-dim avg)=0.009516
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01905  |clip(>=0.999)|= 0.00%  abs.max=0.2414
+eval_action(mode=action_only):  17%|█▋        | 18/104 [00:22<00:39,  2.18it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12128  |goal_delta_xyz|=0.25471  |goal_token|(per-sample avg)=1.30312  goal_token_batch_std(per-dim avg)=0.007990
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02607  |clip(>=0.999)|= 0.00%  abs.max=0.3047
+eval_action(mode=action_only):  18%|█▊        | 19/104 [00:22<00:38,  2.20it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22373  |goal_delta_xyz|=0.33275  |goal_token|(per-sample avg)=1.33108  goal_token_batch_std(per-dim avg)=0.009785
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02528  |clip(>=0.999)|= 0.00%  abs.max=0.3685
+eval_action(mode=action_only):  19%|█▉        | 20/104 [00:22<00:38,  2.20it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20619  |goal_delta_xyz|=0.31313  |goal_token|(per-sample avg)=1.30696  goal_token_batch_std(per-dim avg)=0.010527
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02037  |clip(>=0.999)|= 0.00%  abs.max=0.1715
+eval_action(mode=action_only):  20%|██        | 21/104 [00:23<00:37,  2.20it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21437  |goal_delta_xyz|=0.25568  |goal_token|(per-sample avg)=1.28875  goal_token_batch_std(per-dim avg)=0.009998
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02216  |clip(>=0.999)|= 0.00%  abs.max=0.2590
+eval_action(mode=action_only):  21%|██        | 22/104 [00:23<00:37,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.10736  |goal_delta_xyz|=0.22360  |goal_token|(per-sample avg)=1.29733  goal_token_batch_std(per-dim avg)=0.008064
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02168  |clip(>=0.999)|= 0.00%  abs.max=0.2602
+eval_action(mode=action_only):  22%|██▏       | 23/104 [00:24<00:36,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22797  |goal_delta_xyz|=0.21496  |goal_token|(per-sample avg)=1.31270  goal_token_batch_std(per-dim avg)=0.009272
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02350  |clip(>=0.999)|= 0.00%  abs.max=0.2501
+eval_action(mode=action_only):  23%|██▎       | 24/104 [00:24<00:36,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20351  |goal_delta_xyz|=0.32883  |goal_token|(per-sample avg)=1.29937  goal_token_batch_std(per-dim avg)=0.009696
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01891  |clip(>=0.999)|= 0.00%  abs.max=0.2099
+eval_action(mode=action_only):  24%|██▍       | 25/104 [00:25<00:35,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21621  |goal_delta_xyz|=0.27972  |goal_token|(per-sample avg)=1.29165  goal_token_batch_std(per-dim avg)=0.009818
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02269  |clip(>=0.999)|= 0.00%  abs.max=0.3873
+eval_action(mode=action_only):  25%|██▌       | 26/104 [00:25<00:35,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12287  |goal_delta_xyz|=0.27489  |goal_token|(per-sample avg)=1.30330  goal_token_batch_std(per-dim avg)=0.006965
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02823  |clip(>=0.999)|= 0.00%  abs.max=0.3009
+eval_action(mode=action_only):  26%|██▌       | 27/104 [00:26<00:34,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20617  |goal_delta_xyz|=0.30841  |goal_token|(per-sample avg)=1.31730  goal_token_batch_std(per-dim avg)=0.009114
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02123  |clip(>=0.999)|= 0.00%  abs.max=0.2531
+eval_action(mode=action_only):  27%|██▋       | 28/104 [00:26<00:34,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22023  |goal_delta_xyz|=0.32355  |goal_token|(per-sample avg)=1.30540  goal_token_batch_std(per-dim avg)=0.011169
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02090  |clip(>=0.999)|= 0.00%  abs.max=0.1903
+eval_action(mode=action_only):  28%|██▊       | 29/104 [00:26<00:33,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20856  |goal_delta_xyz|=0.30052  |goal_token|(per-sample avg)=1.30661  goal_token_batch_std(per-dim avg)=0.012234
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02249  |clip(>=0.999)|= 0.00%  abs.max=0.2846
+eval_action(mode=action_only):  29%|██▉       | 30/104 [00:27<00:33,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.10787  |goal_delta_xyz|=0.27480  |goal_token|(per-sample avg)=1.30549  goal_token_batch_std(per-dim avg)=0.008720
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02209  |clip(>=0.999)|= 0.00%  abs.max=0.2418
+eval_action(mode=action_only):  30%|██▉       | 31/104 [00:27<00:33,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22149  |goal_delta_xyz|=0.26112  |goal_token|(per-sample avg)=1.31137  goal_token_batch_std(per-dim avg)=0.008905
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02736  |clip(>=0.999)|= 0.00%  abs.max=0.3301
+eval_action(mode=action_only):  31%|███       | 32/104 [00:28<00:32,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22086  |goal_delta_xyz|=0.33341  |goal_token|(per-sample avg)=1.30878  goal_token_batch_std(per-dim avg)=0.010591
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02072  |clip(>=0.999)|= 0.00%  abs.max=0.2444
+eval_action(mode=action_only):  32%|███▏      | 33/104 [00:28<00:32,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22189  |goal_delta_xyz|=0.33050  |goal_token|(per-sample avg)=1.31288  goal_token_batch_std(per-dim avg)=0.010624
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01907  |clip(>=0.999)|= 0.00%  abs.max=0.2109
+eval_action(mode=action_only):  33%|███▎      | 34/104 [00:29<00:31,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12102  |goal_delta_xyz|=0.22496  |goal_token|(per-sample avg)=1.28903  goal_token_batch_std(per-dim avg)=0.007734
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02652  |clip(>=0.999)|= 0.00%  abs.max=0.2080
+eval_action(mode=action_only):  34%|███▎      | 35/104 [00:29<00:31,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21301  |goal_delta_xyz|=0.26093  |goal_token|(per-sample avg)=1.31368  goal_token_batch_std(per-dim avg)=0.009543
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02564  |clip(>=0.999)|= 0.00%  abs.max=0.2585
+eval_action(mode=action_only):  35%|███▍      | 36/104 [00:30<00:30,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21396  |goal_delta_xyz|=0.34106  |goal_token|(per-sample avg)=1.31074  goal_token_batch_std(per-dim avg)=0.009976
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01862  |clip(>=0.999)|= 0.00%  abs.max=0.2040
+eval_action(mode=action_only):  36%|███▌      | 37/104 [00:30<00:30,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21022  |goal_delta_xyz|=0.26267  |goal_token|(per-sample avg)=1.29874  goal_token_batch_std(per-dim avg)=0.008899
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02147  |clip(>=0.999)|= 0.00%  abs.max=0.1827
+eval_action(mode=action_only):  37%|███▋      | 38/104 [00:31<00:29,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12301  |goal_delta_xyz|=0.21181  |goal_token|(per-sample avg)=1.29279  goal_token_batch_std(per-dim avg)=0.008951
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02245  |clip(>=0.999)|= 0.00%  abs.max=0.1950
+eval_action(mode=action_only):  38%|███▊      | 39/104 [00:31<00:29,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20866  |goal_delta_xyz|=0.27146  |goal_token|(per-sample avg)=1.31753  goal_token_batch_std(per-dim avg)=0.009258
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02328  |clip(>=0.999)|= 0.00%  abs.max=0.2144
+eval_action(mode=action_only):  38%|███▊      | 40/104 [00:31<00:28,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20587  |goal_delta_xyz|=0.31580  |goal_token|(per-sample avg)=1.30162  goal_token_batch_std(per-dim avg)=0.009327
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02018  |clip(>=0.999)|= 0.00%  abs.max=0.2087
+eval_action(mode=action_only):  39%|███▉      | 41/104 [00:32<00:28,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21539  |goal_delta_xyz|=0.31807  |goal_token|(per-sample avg)=1.31180  goal_token_batch_std(per-dim avg)=0.011538
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02507  |clip(>=0.999)|= 0.00%  abs.max=0.2279
+eval_action(mode=action_only):  40%|████      | 42/104 [00:32<00:27,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.10863  |goal_delta_xyz|=0.26347  |goal_token|(per-sample avg)=1.30609  goal_token_batch_std(per-dim avg)=0.007548
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02461  |clip(>=0.999)|= 0.00%  abs.max=0.3970
+eval_action(mode=action_only):  41%|████▏     | 43/104 [00:33<00:27,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.19278  |goal_delta_xyz|=0.28721  |goal_token|(per-sample avg)=1.31138  goal_token_batch_std(per-dim avg)=0.011334
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02437  |clip(>=0.999)|= 0.00%  abs.max=0.2680
+eval_action(mode=action_only):  42%|████▏     | 44/104 [00:33<00:26,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20420  |goal_delta_xyz|=0.27166  |goal_token|(per-sample avg)=1.29320  goal_token_batch_std(per-dim avg)=0.009971
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01836  |clip(>=0.999)|= 0.00%  abs.max=0.1975
+eval_action(mode=action_only):  43%|████▎     | 45/104 [00:34<00:26,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.23560  |goal_delta_xyz|=0.28821  |goal_token|(per-sample avg)=1.31876  goal_token_batch_std(per-dim avg)=0.011646
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02206  |clip(>=0.999)|= 0.00%  abs.max=0.2132
+eval_action(mode=action_only):  44%|████▍     | 46/104 [00:34<00:25,  2.24it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.11997  |goal_delta_xyz|=0.22054  |goal_token|(per-sample avg)=1.28970  goal_token_batch_std(per-dim avg)=0.007745
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02500  |clip(>=0.999)|= 0.00%  abs.max=0.2058
+eval_action(mode=action_only):  45%|████▌     | 47/104 [00:35<00:25,  2.23it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.19208  |goal_delta_xyz|=0.32533  |goal_token|(per-sample avg)=1.31284  goal_token_batch_std(per-dim avg)=0.010650
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02657  |clip(>=0.999)|= 0.00%  abs.max=0.2657
+eval_action(mode=action_only):  46%|████▌     | 48/104 [00:35<00:25,  2.19it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20005  |goal_delta_xyz|=0.29384  |goal_token|(per-sample avg)=1.30634  goal_token_batch_std(per-dim avg)=0.011058
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02196  |clip(>=0.999)|= 0.00%  abs.max=0.1666
+eval_action(mode=action_only):  47%|████▋     | 49/104 [00:35<00:24,  2.20it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20246  |goal_delta_xyz|=0.26812  |goal_token|(per-sample avg)=1.31029  goal_token_batch_std(per-dim avg)=0.013874
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01864  |clip(>=0.999)|= 0.00%  abs.max=0.2297
+eval_action(mode=action_only):  48%|████▊     | 50/104 [00:36<00:24,  2.21it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.12149  |goal_delta_xyz|=0.21351  |goal_token|(per-sample avg)=1.28674  goal_token_batch_std(per-dim avg)=0.007418
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02545  |clip(>=0.999)|= 0.00%  abs.max=0.2239
+eval_action(mode=action_only):  49%|████▉     | 51/104 [00:36<00:23,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20889  |goal_delta_xyz|=0.33825  |goal_token|(per-sample avg)=1.31351  goal_token_batch_std(per-dim avg)=0.011063
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03099  |clip(>=0.999)|= 0.00%  abs.max=0.3423
+eval_action(mode=action_only):  50%|█████     | 52/104 [00:37<00:23,  2.22it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22311  |goal_delta_xyz|=0.29271  |goal_token|(per-sample avg)=1.30537  goal_token_batch_std(per-dim avg)=0.010341
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02386  |clip(>=0.999)|= 0.00%  abs.max=0.2312
+eval_action(mode=action_only):  51%|█████     | 53/104 [00:37<00:22,  2.23it/s][DEBUG goal_token eval] B= 14  |goal_pose_xyz|=0.12019  |goal_delta_xyz|=0.25598  |goal_token|(per-sample avg)=1.30263  goal_token_batch_std(per-dim avg)=0.007255
+[DEBUG norm_stats] B= 14  GT dq_norm abs.mean=0.02740  |clip(>=0.999)|= 0.00%  abs.max=0.2048
+eval_action(mode=action_only):  52%|█████▏    | 54/104 [00:47<02:38,  3.17s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.19307  |goal_delta_xyz|=0.30916  |goal_token|(per-sample avg)=1.31573  goal_token_batch_std(per-dim avg)=0.012795
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03347  |clip(>=0.999)|= 0.00%  abs.max=0.3707
+eval_action(mode=action_only):  53%|█████▎    | 55/104 [00:47<01:55,  2.36s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20620  |goal_delta_xyz|=0.31499  |goal_token|(per-sample avg)=1.31619  goal_token_batch_std(per-dim avg)=0.012531
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03311  |clip(>=0.999)|= 0.00%  abs.max=0.4137
+eval_action(mode=action_only):  54%|█████▍    | 56/104 [00:48<01:25,  1.78s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21839  |goal_delta_xyz|=0.29891  |goal_token|(per-sample avg)=1.29847  goal_token_batch_std(per-dim avg)=0.009146
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02095  |clip(>=0.999)|= 0.00%  abs.max=0.1958
+eval_action(mode=action_only):  55%|█████▍    | 57/104 [00:48<01:05,  1.38s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21765  |goal_delta_xyz|=0.35707  |goal_token|(per-sample avg)=1.33538  goal_token_batch_std(per-dim avg)=0.011314
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02844  |clip(>=0.999)|= 0.00%  abs.max=0.2652
+eval_action(mode=action_only):  56%|█████▌    | 58/104 [00:49<00:50,  1.10s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21328  |goal_delta_xyz|=0.32957  |goal_token|(per-sample avg)=1.31262  goal_token_batch_std(per-dim avg)=0.010590
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02608  |clip(>=0.999)|= 0.00%  abs.max=0.4137
+eval_action(mode=action_only):  57%|█████▋    | 59/104 [00:49<00:40,  1.10it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21945  |goal_delta_xyz|=0.25572  |goal_token|(per-sample avg)=1.28832  goal_token_batch_std(per-dim avg)=0.009592
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02144  |clip(>=0.999)|= 0.00%  abs.max=0.2271
+eval_action(mode=action_only):  58%|█████▊    | 60/104 [00:49<00:33,  1.30it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.23583  |goal_delta_xyz|=0.34399  |goal_token|(per-sample avg)=1.32912  goal_token_batch_std(per-dim avg)=0.012994
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03037  |clip(>=0.999)|= 0.00%  abs.max=0.3032
+eval_action(mode=action_only):  59%|█████▊    | 61/104 [00:50<00:28,  1.49it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20207  |goal_delta_xyz|=0.26536  |goal_token|(per-sample avg)=1.30197  goal_token_batch_std(per-dim avg)=0.012504
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02634  |clip(>=0.999)|= 0.00%  abs.max=0.3737
+eval_action(mode=action_only):  60%|█████▉    | 62/104 [00:50<00:25,  1.66it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21209  |goal_delta_xyz|=0.25203  |goal_token|(per-sample avg)=1.28690  goal_token_batch_std(per-dim avg)=0.008849
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02478  |clip(>=0.999)|= 0.00%  abs.max=0.2873
+eval_action(mode=action_only):  61%|██████    | 63/104 [00:51<00:22,  1.80it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21956  |goal_delta_xyz|=0.32687  |goal_token|(per-sample avg)=1.31548  goal_token_batch_std(per-dim avg)=0.010218
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02285  |clip(>=0.999)|= 0.00%  abs.max=0.2326
+eval_action(mode=action_only):  62%|██████▏   | 64/104 [00:51<00:20,  1.91it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20750  |goal_delta_xyz|=0.31328  |goal_token|(per-sample avg)=1.30752  goal_token_batch_std(per-dim avg)=0.011084
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03223  |clip(>=0.999)|= 0.00%  abs.max=0.3243
+eval_action(mode=action_only):  62%|██████▎   | 65/104 [00:52<00:19,  2.00it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21358  |goal_delta_xyz|=0.23603  |goal_token|(per-sample avg)=1.29933  goal_token_batch_std(per-dim avg)=0.010722
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02455  |clip(>=0.999)|= 0.00%  abs.max=0.3175
+eval_action(mode=action_only):  63%|██████▎   | 66/104 [00:52<00:18,  2.05it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22293  |goal_delta_xyz|=0.34173  |goal_token|(per-sample avg)=1.32072  goal_token_batch_std(per-dim avg)=0.010371
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02498  |clip(>=0.999)|= 0.00%  abs.max=0.3529
+eval_action(mode=action_only):  64%|██████▍   | 67/104 [00:53<00:17,  2.11it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20808  |goal_delta_xyz|=0.31382  |goal_token|(per-sample avg)=1.30664  goal_token_batch_std(per-dim avg)=0.012246
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02641  |clip(>=0.999)|= 0.00%  abs.max=0.3107
+eval_action(mode=action_only):  65%|██████▌   | 68/104 [00:53<00:16,  2.14it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20301  |goal_delta_xyz|=0.28046  |goal_token|(per-sample avg)=1.30040  goal_token_batch_std(per-dim avg)=0.011192
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02380  |clip(>=0.999)|= 0.00%  abs.max=0.2158
+eval_action(mode=action_only):  66%|██████▋   | 69/104 [00:54<00:16,  2.17it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21302  |goal_delta_xyz|=0.34504  |goal_token|(per-sample avg)=1.31872  goal_token_batch_std(per-dim avg)=0.011337
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02704  |clip(>=0.999)|= 0.00%  abs.max=0.2983
+eval_action(mode=action_only):  67%|██████▋   | 70/104 [00:54<00:18,  1.81it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20504  |goal_delta_xyz|=0.28727  |goal_token|(per-sample avg)=1.30241  goal_token_batch_std(per-dim avg)=0.010214
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03414  |clip(>=0.999)|= 0.00%  abs.max=0.3783
+eval_action(mode=action_only):  68%|██████▊   | 71/104 [00:55<00:17,  1.91it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.17257  |goal_delta_xyz|=0.35478  |goal_token|(per-sample avg)=1.30538  goal_token_batch_std(per-dim avg)=0.011723
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02155  |clip(>=0.999)|= 0.00%  abs.max=0.2099
+eval_action(mode=action_only):  69%|██████▉   | 72/104 [00:55<00:16,  2.00it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22840  |goal_delta_xyz|=0.27755  |goal_token|(per-sample avg)=1.30944  goal_token_batch_std(per-dim avg)=0.011374
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02505  |clip(>=0.999)|= 0.00%  abs.max=0.3555
+eval_action(mode=action_only):  70%|███████   | 73/104 [00:56<00:19,  1.58it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20022  |goal_delta_xyz|=0.31664  |goal_token|(per-sample avg)=1.31926  goal_token_batch_std(per-dim avg)=0.013360
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.03269  |clip(>=0.999)|= 0.00%  abs.max=0.3090
+eval_action(mode=action_only):  71%|███████   | 74/104 [00:57<00:17,  1.73it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.18023  |goal_delta_xyz|=0.32671  |goal_token|(per-sample avg)=1.29764  goal_token_batch_std(per-dim avg)=0.008666
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01988  |clip(>=0.999)|= 0.00%  abs.max=0.1957
+eval_action(mode=action_only):  72%|███████▏  | 75/104 [00:57<00:15,  1.86it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21849  |goal_delta_xyz|=0.31777  |goal_token|(per-sample avg)=1.30589  goal_token_batch_std(per-dim avg)=0.011069
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02242  |clip(>=0.999)|= 0.00%  abs.max=0.2468
+eval_action(mode=action_only):  73%|███████▎  | 76/104 [00:58<00:17,  1.61it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21640  |goal_delta_xyz|=0.33642  |goal_token|(per-sample avg)=1.32397  goal_token_batch_std(per-dim avg)=0.011127
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02341  |clip(>=0.999)|= 0.00%  abs.max=0.2346
+eval_action(mode=action_only):  74%|███████▍  | 77/104 [00:58<00:15,  1.76it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.18204  |goal_delta_xyz|=0.25893  |goal_token|(per-sample avg)=1.29784  goal_token_batch_std(per-dim avg)=0.010951
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02132  |clip(>=0.999)|= 0.00%  abs.max=0.2323
+eval_action(mode=action_only):  75%|███████▌  | 78/104 [00:59<00:13,  1.88it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22178  |goal_delta_xyz|=0.33523  |goal_token|(per-sample avg)=1.31121  goal_token_batch_std(per-dim avg)=0.010469
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01912  |clip(>=0.999)|= 0.00%  abs.max=0.2322
+eval_action(mode=action_only):  76%|███████▌  | 79/104 [01:00<00:15,  1.59it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22357  |goal_delta_xyz|=0.36525  |goal_token|(per-sample avg)=1.32624  goal_token_batch_std(per-dim avg)=0.011168
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02328  |clip(>=0.999)|= 0.00%  abs.max=0.2625
+eval_action(mode=action_only):  77%|███████▋  | 80/104 [01:00<00:13,  1.75it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.18905  |goal_delta_xyz|=0.28283  |goal_token|(per-sample avg)=1.30630  goal_token_batch_std(per-dim avg)=0.010995
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01989  |clip(>=0.999)|= 0.00%  abs.max=0.1954
+eval_action(mode=action_only):  78%|███████▊  | 81/104 [01:01<00:12,  1.82it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22843  |goal_delta_xyz|=0.31682  |goal_token|(per-sample avg)=1.30587  goal_token_batch_std(per-dim avg)=0.010551
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02018  |clip(>=0.999)|= 0.00%  abs.max=0.1749
+eval_action(mode=action_only):  79%|███████▉  | 82/104 [01:01<00:13,  1.58it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21957  |goal_delta_xyz|=0.33077  |goal_token|(per-sample avg)=1.32040  goal_token_batch_std(per-dim avg)=0.011471
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02884  |clip(>=0.999)|= 0.00%  abs.max=0.2804
+eval_action(mode=action_only):  80%|███████▉  | 83/104 [01:02<00:12,  1.74it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.18122  |goal_delta_xyz|=0.30450  |goal_token|(per-sample avg)=1.30538  goal_token_batch_std(per-dim avg)=0.009582
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01822  |clip(>=0.999)|= 0.00%  abs.max=0.1453
+eval_action(mode=action_only):  81%|████████  | 84/104 [01:02<00:11,  1.79it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22319  |goal_delta_xyz|=0.38095  |goal_token|(per-sample avg)=1.32135  goal_token_batch_std(per-dim avg)=0.011954
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01892  |clip(>=0.999)|= 0.00%  abs.max=0.2108
+eval_action(mode=action_only):  82%|████████▏ | 85/104 [01:03<00:11,  1.60it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22414  |goal_delta_xyz|=0.33406  |goal_token|(per-sample avg)=1.32402  goal_token_batch_std(per-dim avg)=0.012591
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02384  |clip(>=0.999)|= 0.00%  abs.max=0.2268
+eval_action(mode=action_only):  83%|████████▎ | 86/104 [01:04<00:10,  1.75it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.13904  |goal_delta_xyz|=0.19372  |goal_token|(per-sample avg)=1.28523  goal_token_batch_std(per-dim avg)=0.009326
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01745  |clip(>=0.999)|= 0.00%  abs.max=0.1954
+eval_action(mode=action_only):  84%|████████▎ | 87/104 [01:04<00:09,  1.76it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21653  |goal_delta_xyz|=0.29454  |goal_token|(per-sample avg)=1.30816  goal_token_batch_std(per-dim avg)=0.010000
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02295  |clip(>=0.999)|= 0.00%  abs.max=0.1995
+eval_action(mode=action_only):  85%|████████▍ | 88/104 [01:05<00:10,  1.59it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21945  |goal_delta_xyz|=0.31313  |goal_token|(per-sample avg)=1.32540  goal_token_batch_std(per-dim avg)=0.013034
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02936  |clip(>=0.999)|= 0.00%  abs.max=0.3717
+eval_action(mode=action_only):  86%|████████▌ | 89/104 [01:05<00:08,  1.74it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.15563  |goal_delta_xyz|=0.23760  |goal_token|(per-sample avg)=1.29084  goal_token_batch_std(per-dim avg)=0.008845
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01911  |clip(>=0.999)|= 0.00%  abs.max=0.1691
+eval_action(mode=action_only):  87%|████████▋ | 90/104 [01:06<00:08,  1.72it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22416  |goal_delta_xyz|=0.34750  |goal_token|(per-sample avg)=1.31317  goal_token_batch_std(per-dim avg)=0.010823
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02255  |clip(>=0.999)|= 0.00%  abs.max=0.2570
+eval_action(mode=action_only):  88%|████████▊ | 91/104 [01:07<00:08,  1.62it/s][DEBUG goal_token eval] B= 14  |goal_pose_xyz|=0.21880  |goal_delta_xyz|=0.34063  |goal_token|(per-sample avg)=1.33056  goal_token_batch_std(per-dim avg)=0.012447
+[DEBUG norm_stats] B= 14  GT dq_norm abs.mean=0.03071  |clip(>=0.999)|= 0.00%  abs.max=0.4539
+eval_action(mode=action_only):  88%|████████▊ | 92/104 [01:07<00:06,  1.92it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20481  |goal_delta_xyz|=0.24361  |goal_token|(per-sample avg)=1.29447  goal_token_batch_std(per-dim avg)=0.008381
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01741  |clip(>=0.999)|= 0.00%  abs.max=0.2357
+eval_action(mode=action_only):  89%|████████▉ | 93/104 [01:08<00:06,  1.63it/s][DEBUG goal_token eval] B=  7  |goal_pose_xyz|=0.22219  |goal_delta_xyz|=0.25356  |goal_token|(per-sample avg)=1.29350  goal_token_batch_std(per-dim avg)=0.008388
+[DEBUG norm_stats] B=  7  GT dq_norm abs.mean=0.02201  |clip(>=0.999)|= 0.00%  abs.max=0.1679
+eval_action(mode=action_only):  90%|█████████ | 94/104 [01:17<00:33,  3.30s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20329  |goal_delta_xyz|=0.30652  |goal_token|(per-sample avg)=1.30680  goal_token_batch_std(per-dim avg)=0.008740
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01560  |clip(>=0.999)|= 0.00%  abs.max=0.2426
+eval_action(mode=action_only):  91%|█████████▏| 95/104 [01:18<00:22,  2.45s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20695  |goal_delta_xyz|=0.28516  |goal_token|(per-sample avg)=1.29597  goal_token_batch_std(per-dim avg)=0.007640
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02194  |clip(>=0.999)|= 0.00%  abs.max=0.1582
+eval_action(mode=action_only):  92%|█████████▏| 96/104 [01:18<00:14,  1.85s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20219  |goal_delta_xyz|=0.32523  |goal_token|(per-sample avg)=1.30488  goal_token_batch_std(per-dim avg)=0.007694
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01947  |clip(>=0.999)|= 0.00%  abs.max=0.2782
+eval_action(mode=action_only):  93%|█████████▎| 97/104 [01:19<00:09,  1.43s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.20303  |goal_delta_xyz|=0.25276  |goal_token|(per-sample avg)=1.29787  goal_token_batch_std(per-dim avg)=0.008130
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01844  |clip(>=0.999)|= 0.00%  abs.max=0.2049
+eval_action(mode=action_only):  94%|█████████▍| 98/104 [01:19<00:06,  1.13s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.18675  |goal_delta_xyz|=0.19110  |goal_token|(per-sample avg)=1.29437  goal_token_batch_std(per-dim avg)=0.008425
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01704  |clip(>=0.999)|= 0.00%  abs.max=0.1851
+eval_action(mode=action_only):  95%|█████████▌| 99/104 [01:20<00:04,  1.08it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.19795  |goal_delta_xyz|=0.23475  |goal_token|(per-sample avg)=1.29999  goal_token_batch_std(per-dim avg)=0.007182
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02099  |clip(>=0.999)|= 0.00%  abs.max=0.1605
+eval_action(mode=action_only):  96%|█████████▌| 100/104 [01:20<00:03,  1.28it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.21887  |goal_delta_xyz|=0.27415  |goal_token|(per-sample avg)=1.31250  goal_token_batch_std(per-dim avg)=0.008282
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.01944  |clip(>=0.999)|= 0.00%  abs.max=0.1921
+eval_action(mode=action_only):  97%|█████████▋| 101/104 [01:20<00:02,  1.47it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.24419  |goal_delta_xyz|=0.24691  |goal_token|(per-sample avg)=1.32056  goal_token_batch_std(per-dim avg)=0.008044
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02139  |clip(>=0.999)|= 0.00%  abs.max=0.2020
+eval_action(mode=action_only):  98%|█████████▊| 102/104 [01:22<00:01,  1.07it/s][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.23516  |goal_delta_xyz|=0.19104  |goal_token|(per-sample avg)=1.31402  goal_token_batch_std(per-dim avg)=0.008506
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02542  |clip(>=0.999)|= 0.00%  abs.max=0.2889
+eval_action(mode=action_only):  99%|█████████▉| 103/104 [01:24<00:01,  1.21s/it][DEBUG goal_token eval] B= 22  |goal_pose_xyz|=0.22967  |goal_delta_xyz|=0.22681  |goal_token|(per-sample avg)=1.30064  goal_token_batch_std(per-dim avg)=0.007377
+[DEBUG norm_stats] B= 22  GT dq_norm abs.mean=0.02069  |clip(>=0.999)|= 0.00%  abs.max=0.1961
+eval_action(mode=action_only): 100%|██████████| 104/104 [01:26<00:00,  1.47s/it][DEBUG goal_token eval] B= 21  |goal_pose_xyz|=0.21986  |goal_delta_xyz|=0.28243  |goal_token|(per-sample avg)=1.31214  goal_token_batch_std(per-dim avg)=0.008671
+[DEBUG norm_stats] B= 21  GT dq_norm abs.mean=0.02060  |clip(>=0.999)|= 0.00%  abs.max=0.3320
+eval_action(mode=action_only): 105it [01:36,  4.20s/it]                         eval_action(mode=action_only): 105it [01:36,  1.08it/s]
+[eval_action] Metrics saved: eval_action_logs/20260810_092007-eval_action-split=test-seed=42-mode=action_only/metrics_action.json
