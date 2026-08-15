@@ -1,289 +1,158 @@
-# Questions
+6. WAM for TableScene Nav 3.0 （2026.8.10）
+排查总表（从 42× 尺度膨胀发现 → 现在）
+一、发现问题（触发点）
+Version1 权重 eval（action_only 模式）结果惨不忍睹：
 
-> 记录评估管线 / 训练对齐过程中定位到的 Bug 与待澄清问题，含复现、根因、影响文件、修复方案。
+- 单步 L2 action/delta_q_pred_l2_last ≈ 0.65 rad ，是 GT 单步 0.015 rad 的 42×
+- q_improvement 全负（越跑越远）
+- q_success_at_0p05 恒为 0
+二、Phase 0 / 1 / 2-A：伪根因排除（8 候选排除 7 个，实锤真因只剩「步尺度 42× 膨胀」）
+伪根因候选
+排除手段
+结论
+备注
+数据布局错（gripper slot 顺序）
+ocs/data_check_results.md 实测 7 关节纯 Da=7，gripper 独立字段
+❌ 排除
 
----
+评估管线错（q_goal 定义 / rollout 口径）
+GT oracle 二分实验：eval_action.py 加 OVERRIDE_Q_ACTION_WITH_GT=1 hook → q_improvement≈+0.202 rad / success=100%
+❌ 排除（评估管线 100% 自洽）
 
-## 1. `goal/q_improvement/mean` 全负、`q_success` 恒 0（原「gripper_channel 顺序」根因 **已被数据侧实锤推翻**，本章节为修正版）
+goal 定义错（落在回摆/过冲帧）
+GT oracle 100% 成功实锤
+❌ 排除
 
-> ⚠️ **顶部实锤验证结论（2026-08-09 追加，依据 `docs/data_check_results.md §二~§五`）**：
-> 原分析基于 `pointworld/losses.py:177-179` 注释假设的「7-slot = Δq1~Δq6 + gripper」布局，**与当前 FrankaNav WDS 数据的真实分布完全不符**。基于该假设给出的「调换 try/except 顺序」修复方案是**纯退化操作**（数值不变、每个 batch 多一层异常栈、误导布局假设），**禁止执行**。数据侧 4 条实锤如下：
-> 
-> | # | 证据（来自 data_check_results.md） | 推翻的原假设 |
-> |---|---|---|
-> | 1 | **`joint_positions` 7 槽全是关节**：slot[0]~[6] 的 std 在 `1e-3 ~ 1e-4 rad` 同一关节波动量级；slot[6]（原被假设为 gripper）std=3.85e-4 rad，与 slot[0]~[5] 完全一致（`data_check_results.md §三 3.2` std 表）。 | 原假设「slot[6] = gripper 标量」❌ |
-> | 2 | **Gripper 是独立字段**：`joint_positions.npy` 与 `gripper_positions.npy` 是两个完全独立的数据集字段，从未做过拼接（§三 3.1 字段全集）。`gripper_positions` 恒=0.725（硬编码占位值），与 7 关节槽位无任何重叠（§三 3.3）。 | 原假设「gripper 被拼入第 7 槽」❌ |
-> | 3 | **当前默认 `gripper_channel=False` 路径数值完全正确**：Da=7 输入下，`gripper_channel=False` → dq=(B,H,7) → `dq.shape[-1]==7` 断言一次通过 → cumsum rollout 口径正确（§四 4.1 路径推演表）。 | 原假设「默认 False 把 gripper 混入 q7 导致发散」❌ |
-> | 4 | **调换 try/except 顺序 = 纯退化**：先 True 会抛 `ValueError(dq=B,H,6≠7)` → except 回退 False → 数值**完全相同**，但每个 batch 多一层 Python 异常栈（eval 全 split 慢 5~10%），且给维护者传递「当前数据是 6joint+1gripper 布局」的错误心智模型（§四 4.1 + §五 5.1）。 | 原修复方案「调换顺序」❌ |
+norm_stats 饱和（clip ±1 顶满）
+eval 期 DEBUG_NORM_STATS hook → saturation=0%
+❌ 排除
 
-### 现象
-- Smoke-1 评估结果（mode=world_action，ckpt=version1/model-last.pt）：
+world 分支影响（action_only ≠ world+action）
+world 分支关闭的 action_only 部署路径完全不跑 world，GT oracle 路径一致
+❌ 排除
 
-| 指标 | 值 | 物理含义 |
-|---|---|---|
-| `goal/q_start_err/mean` | `0.186 rad` ≈ 10.6° | rollout 开始前，当前关节 q0 就离目标 q_goal 很近 |
-| `goal/q_final_err/mean` | `2.074 rad` ≈ 118.9° | rollout 完 H=10 步动作后反而离目标更远 |
-| `goal/q_improvement/mean` | `-1.889 rad`（全负） | 动作策略方向性完全相反，越跑越偏 |
-| `goal/q_success_at_0p02/mean` | `0.0`（0%） | 严格阈值 0.02 rad 成功率 0 |
-| `goal/q_success_at_0p05/mean` | `0.0`（0%） | 宽松阈值 0.05 rad 成功率也是 0 |
+progress BPTT 梯度稀释（欧拉 50 步 dt^N 下溢）
+P0 行 step 300/500 prog_raw=strict 0 ，梯度已经传回来了
+❌ 排除
 
-- 不是统计抖动：q_improvement 的 min/max 分别为 -2.0 / -1.7，**全部样本全负**。
-- Smoke-2（action_only）同样全负，Smoke-3 both 模式 w/ vs ao/ 两侧 equally bad，**与跑不跑 world 分支无关**。
+final-only 梯度压过 step（goal 比例太大）
+P0 行 R_g/a≈0.01 （goal 只占 1% 梯度）
+❌ 排除
 
-### 已 100% 排除的伪根因（8 条铁证，Phase 0-2B P0/P1 全部跑完）
-| # | 伪根因（已排除） | 排除依据（实锤） | 对应实验/指标 |
-|---|---|---|---|
-| 1 | ❌ rollout gripper_channel 顺序把 gripper 混入 q7 | data_check_results.md §三 slot std 实测：slot[6] std=3.85e-4 rad（关节级），独立 gripper 字段未拼接 | 数据侧 |
-| 2 | ❌ 数据侧 joint / gripper 存储布局写反 | MoveIt! Panda 7DoF URDF 对齐 + gripper_positions 独立字段恒=0.725 | 数据侧 |
-| 3 | ❌ both 模式两次 forward 输入污染 | Smoke-3 ao/ 与 w/ 的 q_start_err **完全一致 = 0.2024 rad**，输入严格对齐 | both（20260808_164548） |
-| 4 | ❌ 评估管线 Bug：q_goal 落在回摆/过冲帧 | **GT oracle（OVERRIDE_Q_ACTION_WITH_GT=1）** 下：`q_final_err ≈ 1.9e-9 rad`（浮点精度）、`q_improvement = +0.2024 rad`（正）、`success = 100%` → 评估管线 100% 自洽 | GT oracle（20260808_175056） |
-| 5 | ❌ norm_stats / clip 全饱和（原候选 3） | DEBUG_NORM_STATS 实锤：**saturation_pct = 0.00%（全 batch）**；`dq_norm_gt_abs.mean = 0.0231`（< 0.1，远未饱和）；abs.max=0.454（全局最大仍 < 0.999 阈值） | DEBUG_NORM_STATS（20260808_181331 JSON L16-22） |
-| 6 | ❌ goal_conditioned 注入失败（goal_token 恒零/常向量，原候选 4） | DEBUG_GOAL_TOKEN 实锤：`goal_token_batch_std(per-dim avg)=0.007284/0.008554`（>0，非 const）；`goal_pose_xyz=0.22~0.23`（非零）；`goal_delta_xyz=0.23~0.28`（goal≠current）；`goal_token_norm≈1.26`（encoder 正常输出） | DEBUG_GOAL_TOKEN（20260808_181331 Terminal L997, L1004, L1011） |
-| 7 | ❌ 原生 world epe/confidence 相关 Bug 导致 action 学坏 | epe 指标镜像已修；ao 分支 confidence gate 已修；world_ran_rate 0/1 控制流完全正确；且 q_improvement 与跑不跑 world 分支无关（Smoke-1/2/3 全负） | Smoke-1/2/3 |
-| 8 | ❌ 预训练权重结构（纯 PointWorld 无 action head）导致加载错乱 | 已在评估期显式从 state_dict 反推 scene/robot dim，模型初始化 OK；version1 成功加载并输出合理量级 action（非 NaN/Inf），非权重加载问题 | 评估初始化日志 |
+训练期 loss 权重 / 监督口径导致步尺度 42× 膨胀（候选 5）
+↓ ↓ ↓ 见 Phase 2-B
+✅ 留下，真根因
 
-### 新定位（唯一命中根因）：**训练期 loss 权重失衡 + progress/goal loss 定义的 final-only 梯度迫使单步尺度膨胀 42×**
+三、Phase 2-B 真根因定位（两个叠加 bug，不是一个） 根因 1（最硬的一个）：欧拉积分步数 default=4，不是 50，4 步 dt=0.25 直接把 randn 方差积分成 0.66 rad/步
+实锤链（几何映射完美对上 eval 的 0.64 rad）：
+1. arguments.py:174 默认 --action_num_inference_steps=4 （不是 50）
+2. 4 步欧拉 dt=1/4=0.25，每步 actions = actions + 0.25 * v_pred
+3. v_pred 目标是 a* - noise ， noise = N(0,1) ，7 维→ E[||v||₂]≈√7≈2.646（归一化空间）
+4. 4 步积分完 x_end ≈ 2.646 归一化 × 0.25 rad = 0.66 rad/step ✅ 正好对上 eval 的 0.64 rad（误差<3%）！ 根因 2（叠加，导致卡在 -0.012 rad 灰色区转不正）：progress_loss 只有 penalty 端，无 bonus 端，卡在「end ≈ start」边界
+实锤：
+- version3（ni=50+dq_cap）训练期 step 300/500 prog_raw=strict 0 → 卡在边界不学习
+- eval 期 dropout 关 → 微小分布 shift 让 end_err = 1.06 × start_err → q_improvement=-0.012 rad（灰色区）
+四、修复阶段（3 轮）
+阶段
+做了什么
+解决了什么问题
+新问题
+阶段 P-1 ：velocity_head 级正则（λ_reg=5， relu(E[v²]-1.1) ）
+pi_action_head.forward() return 前直接罚 pred_velocity 输出二阶梯度，绕过 BPTT 稀释
+正则链路通（W&B 命中 > 2000 次），但 eval 尺度只降了 2%（0.65→0.64），完全没命中
+没解决核心，欧拉步数的几何映射才是主因
+阶段 P-2-1（命中 42× 根因） ：ni=50 + dq_hard_cap
+① Euler 步数 default=4→50（dt 缩小 12.5×）；② _sample_impl 每步 Euler 后硬 clamp 归一化 joint-L2 到 GT 1.2× 上限（0.193 归一化 = 0.048 rad）
+✅ 步尺度从 42×→2.7×（0.65→0.0408 rad），标准 1 直接过；✅ 超调从 10.8×→1.06×（只差 6% 转正）
+卡在 -0.012 rad 灰色区间（q_improvement 不转正），progress_loss 只有 penalty 端没 bonus
+阶段 P-2-2（bonus 修复）首版过拟合投机解：α=0.5, λ=1.0
+progress_loss 拆成 penalty - α·bonus ，α=0.5, λ_progress=1.0
+❌ 完全失败（bonus 梯度占 action 梯度 200% 588%，R_p/a=-2 -6，pct=100% 假完美），学了「Δq=c·(q_goal−q_0)」的硬直线作弊解，eval 反向恶化 4.7×→-0.0587 rad
+最后未执行 ：最终结论是 bonus 结构本身和逐帧 GT delta_q 监督存在结构性冲突（只要 bonus 给「终点越近奖励越多」就会鼓励直线投机解），所以这版废弃，没跑
+阶段 P-2-3（bonus 结构废弃） ：整项目彻底删 progress_bonus 全部代码
+① losses.py _compute_goal_progress_losses_joint 回到纯 penalty-only（relu(end-start)，无 α/bonus/penalty 拆分）；② arguments.py 删除 --progress_bonus_alpha 全链；③ P0 诊断打印从 α=xx 改成只打 rel/pct ；④ docstring 全改成一行 # 注释（消灭 SyntaxError）
+✅ losses.py 连续 3 处 SyntaxError 彻底修掉（leading-zeros 日期 token / unterminated triple-quote）；✅ bonus 和逐帧 GT delta_q 的结构性冲突 100% 清除；✅ 训练期 P0 诊断无 globals DDP race，不再 α=nan
+bonus 端的轻微「拉近 q_final」能力没了，转正要靠别的手段（goal_w 调强）
+阶段 P-2-4（goal_loss_weight 上调 + 编码器冻结分期 unfreeze） ：goal_w=0.5 + action_warmup=500 / encoder=1500 / world=3000
+① goal_w 从 0.1→0.5（final 点精确监督 R_g/a 从 1%→5%~8%，和逐帧 GT delta_q 同方向无冲突， 不会学直线投机解 ）；② 3 级 unfreeze 避免加载 legacy-v1 ckpt 初期 action_head 被大梯度冲坏；③ train.sh 顶部修复 WANDB_MODE=online 卡死 rank0 → 改 offline + Gloo timeout 延长
+✅ 小 subset（EVAL_NUM_BATCHES=10）上首次出现 q_improvement= +0.00313 rad（转正！） 、q_final/start=0.985（第一次 < 1）；✅ 步尺度 delta_q_last 稳定在 0.0397 rad（2.65× GT，标准 1 完美）；✅ 修复 DDP 死锁（Gloo 600s 超时 rank0 被 W&B 卡死）
+全量 eval 集（EVAL_NUM_BATCHES=-1）下转正又掉回负，说明转正信号的信噪比太低、全量集方差大；另外 success_joint / success_pos 长期全 0
+阶段 P-2-5（强训 5k 多锚点保存） ：max_train_steps=5000 + save_freq=500（10 锚点 checkpoint） + 自动遍历 BEST_CKPT
+① checkpointing.py 改：每次 save 除了 model-last.pt 额外写 model-step-{N}.pt（永不覆盖，选 best ckpt 不用重训）；② trainer.py 3 处 max_train_steps 出口强制 save（兜底 ckpt）；③ eval_wam.sh 升级成批量锚点遍历 + 按 q_improvement 降序排 Top3 BEST_CKPT
+✅ 10 个锚点 ckpt 完整保留（500/1000/1500/…/5000 + last）；✅ 能定位到泛化最优的 early stop 锚点，不会被 step 5000 过拟合权重误导；✅ 所有 eval 结果改存 /home/wangyuhan/PointWorld/results/ 永久留存，重启不丢
+锚点排名在两次 run 之间漂移（信噪比低，10 个锚点 q_improve 在一个平坦盆地里 -0.05~-0.12 波动，排名不可靠）
+阶段 P-2-6（SR_POS MISSING 根治） ：delta_q 路径加 Franka Panda 7DOF 解析 FK 算纯末端位置 SR
+① eval_action.py 新增 4 个 helper：RPY→Rot / Axis-Angle→Rot / Rot→Quat / _fk_panda_robotiq_gripper_pose(q_7dof,[B,7]) ；② 把原 delta_q 路径 final_xyz=None 的 skip 替换成 FK(qf) 并加 q0/qf None 安全检查 + 参照系偏移 10cm WARN 自检；③ eval_wam.sh 8 处新增 SR_POS 2cm/5cm 打印 / CSV 写 / 汇总表 ⭐ 高亮
+✅ SR_POS（只看 gripper XYZ 到目标点，不引入 joint 角度）指标链路 100% 闭环 ，不再 MISSING；✅ 对照组 A GT oracle：FK(q0)=right_gripper_pose 误差 < 1mm（参照系对齐，FK 数值正确）；✅ 不再需要手动切 ACTION_TARGET=delta_ee 才能算末端 SR
+SR_POS 2cm/5cm 算出来全是 0%（不是 MISSING，是真 0）——几何换算：best ckpt q_final_err=0.2553 rad → 末端 EE L2 误差 ≈ 12~13 cm → 仍为 5cm 阈值的 2.5 倍，精度差 5 倍，要 next stage 强训才会出正样本
+阶段 P-2-7（stage_1 5k 强训 + 10 锚点全量 eval，当前已完成） ：运行批量锚点 eval，对照组 A 复用，10 个 anchor 全量跑，SR_POS 出数
+① 修复 eval_wam.sh 2 处 Bash 语法错误（if/fi 悬空 fi + CSV 列数不匹配）；② 运行 stage_1 10 个锚点的全量评估（EVAL_NUM_BATCHES=-1），按 q_improvement 降序排序
+✅ 步尺度合规性 10 个锚点全部落在 0.0412~0.0542 rad 窄区间（标准 1 上限 0.05 rad 波动仅 ±13 mrad， 极稳定 ），证明 42× 膨胀根因修彻底；✅ BEST_CKPT=model-last（q_improve=-0.0529 q_final=0.2553 final/start=1.261）；✅ 不用 bonus 纯靠 goal_w=0.5 的正则方向正确，没有学直线投机解（q_final/start 没像 bonus α=0.5 时飙到 4.7×）
+① 指标盆地：10 锚点 q_improve 全部落在 -0.05~-0.16 rad，全没跨过转正门槛 0， 信噪比低导致锚点排名漂移 （两次 run best 从 step-4000 → model-last，排名差 6）；② 转正门槛还剩 0.053 rad 缺口，SR_POS 2cm/5cm 全 0 长期目标还远；③ eval_wam.sh SR_POS 仍然全 0，缺 next stage 更高训练量
+阶段 P-2-C（下一步，未开始）：goal_w=0.75 + λ_reg=3 + mts=10000，stage_2 强训 （见下方「下一步说明」）
+① goal_w 0.5→0.75（final 精确落目标监督再 +50%，仍 < 1，避免完全直线投机解）；② λ_reg 5→3（让步尺度从硬压在 0.047 rad 放松到 ~0.06 rad，多 2 度空间走构型空间的可行路径，否则被正则完全固定住无法更接近目标）；③ max_train_steps 5000→10000，save_freq=1000，eval_freq=2000
+预期解决：q_improve 跨过 0 转正、q_final/start < 1（终点比起点近）、SR_POS@5cm 首次出 5%~15% 正样本（末端进入 5cm 球），三个门槛连破
+阶段未开始，留待验证）可能的新问题：goal_w=0.75 会不会又像 bonus 一样学直线投机解；λ_reg=3 让步尺度突破标准 1 上限 0.05 rad（需要密切监视 delta_q_last < 0.06）
 
-#### 核心证据（1 个量级比对 + 1 个训练代码结构比对）
-**证据 A：评估期权重预测单步尺度 vs GT 单步尺度的 42× 膨胀**（来自 20260808_181331 metrics + DEBUG_NORM_STATS 反推）
-
-| 指标 | 值（真实 rad 量纲） | 推导来源 |
-|---|---|---|
-| **GT delta_q 单步 per-joint 平均增量**（训练期监督目标的真实步长） | **≈ 0.0058 rad / per-joint** | `dq_norm_gt_abs.mean=0.0231`（归一化空间）× `action_q_scale=0.25 rad`（pi_action_head.py 默认） |
-| **GT delta_q 单步 7DoF L2**（训练目标 step L2 量级） | **≈ 0.0153 rad ≈ 0.88°** | `0.0058 × sqrt(7)`（7DoF L2 放大） |
-| **权重预测 delta_q 单步 7DoF L2 last**（模型真正学出来的步长） | **≈ 0.6535 rad ≈ 37.4°** | metrics `action/delta_q_pred_l2_last/mean`（JSON L30-36） |
-| **膨胀倍率** | **≈ 0.6535 / 0.0153 ≈ 42.7×** |  |
-
-**→ 权重学到的每步增量，是 GT 训练目标每步增量的 40+ 倍。H=10 步累积的话，「rollout 1 步就应该到达 chunk_target_step」= 方向正确但尺度 ×10，剩下 9 步继续朝同一方向走 = 严重超调远离目标 → 正好就是 `q_start_err=0.20 → q_final_err=2.19 → q_improvement=-1.99（全负）` 的几何图像。**
-
-**证据 B：训练期 goal/progress loss 代码结构实锤——只有 final-only 信号，没有 per-step 尺度约束**（`pointworld/losses.py:165-214`）
-
-```python
-# losses.py:172-192  rollout 长度：就是整个 H_a（默认 H=10）
-_q_seq, q_pred_final = _rollout_terminal_delta_q_joints(q0, pred_delta_q, gripper_channel=False)
-
-# losses.py:199-200  chunk_target_step = min(H_a, Tj-1) = 目标是 chunk 末端（H=10 步后）
-chunk_target_step = min(H_a, T_j - 1)
-q_goal = joints[:, chunk_target_step, :]
-
-# losses.py:204-205  ❌ 关键缺陷 1：goal_loss 只惩罚「终端一步」的 Huber distance
-#                  对中间 9 步的增量尺度、路径连续性、每步能量完全没有监督
-goal_joint_loss = huber_q(q_pred_final, q_goal)   # 只看 final vs goal
-
-# losses.py:209-212  ❌ 关键缺陷 2：progress_loss 只惩罚「离目标更远」，
-#                  没有任何梯度鼓励「每步靠近多少（progress bonus）」
-q_start_err = torch.norm(q0 - q_goal, dim=-1)
-q_end_err   = torch.norm(q_pred_final - q_goal, dim=-1)
-progress_joint_loss = torch.relu(q_end_err - q_start_err).mean()
-# 注意：relu(end-start) = 只 penalize 跑远了；如果 final 接近目标 progress=0
-# 梯度只在「离目标更远」时触发；「离目标更近」梯度=0，没有 signal。
-```
-
-然后看 L_total 的权重组合（`losses.py:468-568`）：
-```
-L_total = λ_w * L_world + λ_a * L_action + λ_g * L_goal + λ_p * L_progress
-```
-- `L_action`（步级 delta_q L2 / MAE 在归一化空间）默认 `λ_a = action_loss_weight = 1.0`（`losses.py:552` 取默认 1.0）
-- `L_goal`（final-only Huber）默认 `λ_g = goal_loss_weight`（CLI 可传）
-- `L_progress`（final-only relu penalize-away）默认 `λ_p = progress_loss_weight`（CLI 可传）
-
-**→ 如果 λ_g / λ_a 太大（例如 λ_g=10, λ_a=1），或干脆训练期没开 L_action**，那么反向传播到 action head 的梯度**几乎只有「把 chunk-final joint 推到 q_goal」这一条 signal：
-
-  - 梯度方向 = ∂(final_err)/∂(每步 dq) 是一个 H 维度上**全相等的常向量**（每步对 final 的贡献相同，因为是 cumsum）
-  - 网络学到的就是「所有 H 步都朝 q_goal 方向推一把」= 每步都加同样大小的 Δ → H=10 步就是 × 10 倍超调 → 正好 ×40 量级的膨胀
-  - λ_p 里的 relu 也救不了：因为 final 越跑越远触发 progress_loss 的梯度也是「反方向减小误差」但仍是同量级，无法压住 10 步同方向累积的尺度
-
-#### 直接导致的行为（完全匹配我们的观察）
-| 观察到的现象（metrics） | 用本根因直接解释 |
-|---|---|
-| `q_start_err=0.20 rad` 很小，但 rollout 后 `q_final_err=2.19 rad` 放大 10.8 倍 | 每步尺度 ×10 累积 = 前 1 步到达目标，后 9 步继续朝同方向推 = 超调 10× |
-| `q_improvement` **所有样本全负**（max=-1.64, min=-2.28） | 尺度 ×40 必然越跑越远，没有任何样本例外 |
-| `action/delta_q_pred_l2_last/mean = 0.65 rad`（GT 目标步长 0.015 rad 的 42 倍） | final-only 梯度把「H 步合起来要走 0.2 rad」摊到每步上，梯度相等所以每步都走了大约 0.2 rad（≈0.65 rad L2 / sqrt(7) ≈ 0.246 rad per-joint → 确实每步就想一步到位） |
-| Smoke-1/2/3 三种 mode **同样全负、同样量级** | 根因在训练期 action head，与 run_world_branch 无关（跑不跑 world 都不影响 loss 权重结构） |
-| GT oracle 替换后 100% 正向收敛、final_err≈0 | 评估管线正确，这是之前 Phase 1 已经铁证的。现在只要 loss 结构正确，模型就该学到正确方向与尺度。 |
-
-### 涉及文件 / 代码行（更新后，重点在训练期 loss 权重与结构）
-| 文件 | 行 | 作用 / 待查点 |
-|---|---|---|
-| `pointworld/losses.py` | 165–214 | `_compute_goal_progress_losses_joint()`：**final-only 的 L_goal / L_progress 缺陷点；progress 缺少 bonus 信号点**。 |
-| `pointworld/losses.py` | 550–575 | `internal_loss_fn`：**λ_a (action_loss_weight) / λ_g (goal_loss_weight) / λ_p (progress_loss_weight) 三项默认值及 CLI 传入**，决定实际梯度比例。 |
-| `pointworld/base.py` | 512–520 | `DeltaQActionScales` 默认 `q=0.25`：实际与数据匹配 OK（已由饱和 0% 实锤），**无需修改**。 |
-| `pointworld/pi_action_head.py` | 323–378 | 目标构建与归一化：已实锤与数据匹配 OK，**无需修改**。 |
-| `pointworld/losses.py` | 47–86 | `_rollout_terminal_delta_q_joints()`：默认 False 路径正确；True 死代码保留（questions.md 原 Phase 3），**非当前问题根因**。 |
-
-### 可落地 Action Items（P0-P2，按依赖顺序）
-
-#### P0（10 分钟跑完，给出 loss 权重实锤）：打印训练期 4 条 loss 的 raw+weighted+weight 值
-在训练脚本（或 `internal_loss_fn` return 前）**每 100 step 打印以下 7 个值**：
-```python
-# pointworld/losses.py internal_loss_fn 内，最后 return 之前插：
-if training and (getattr(model.args, "global_step", 0) % 100 == 0):
-    import sys as _sys
-    print(
-        f"[LOSS step={getattr(model.args, 'global_step', 0)}] "
-        f"action_raw={log_dict.get('action_loss_raw'):.4e}  λ_a={log_dict.get('action_loss_weight'):.3f}  "
-        f"action_w={log_dict.get('action_loss_weighted', 0.0):.4e}  |  "
-        f"goal_raw={log_dict.get('goal_loss_raw', 0.0):.4e}  λ_g={log_dict.get('goal_loss_weight', 0.0):.3f}  "
-        f"goal_w={log_dict.get('goal_loss_weighted', 0.0):.4e}  |  "
-        f"prog_raw={log_dict.get('progress_loss_raw', 0.0):.4e}  λ_p={log_dict.get('progress_loss_weight', 0.0):.3f}  "
-        f"prog_w={log_dict.get('progress_loss_weighted', 0.0):.4e}",
-        flush=True, file=_sys.stderr,
-    )
-    # 直接算梯度比例（更直观）：
-    # ratio_g_a = goal_loss_weighted / max(action_loss_weighted, 1e-12)
-    # ratio_p_a = progress_loss_weighted / max(action_loss_weighted, 1e-12)
-```
-**诊断规则**：
-- `goal_loss_weighted / action_loss_weighted > 5` → **λ_g / λ_a 比例过大**，final-only 梯度压过步级尺度 → 命中根因
-- `progress_loss_raw ≈ 0`（训练中稳定 ≈ 0）→ progress_loss 的 relu 几乎没触发 signal，**只有 goal_loss 在驱动** → 命中根因
-- `action_loss_raw / goal_loss_raw` 归一化空间下的量级比，如果 `action_raw` 比 `goal_raw` 小 100 倍 → 即使 λ=1 也会被 goal 的梯度占优 → 命中
-
-#### P1（依据 P0 诊断结果二选一，重训 version2）
-
-##### 方案 A · 调 loss 权重（首选，代码 0 改动，仅 CLI）
-- **触发条件（P0 打印出来的数值满足任一）**：
-  1. `ratio_g_a = goal_loss_weighted / action_loss_weighted  >  5`
-  2. `ratio_p_a = progress_loss_weighted / action_loss_weighted  >  5`
-  3. `progress_loss_raw` 训练全程稳定 ≈ 0（relu 永远不触发，只有 goal 在驱动）
-- **CLI 操作（直接写进训练脚本参数）**：
-  ```bash
-  # 原则：让 action_loss_weighted ≈ goal_loss_weighted 的量级（梯度对半分，压单步尺度）
-  --action_loss_weight   1.0           # 保持默认 1.0，作为比例锚点（一般不动）
-  --goal_loss_weight     0.3 ~ 1.0     # ← 关键：从当前值调小到 ratio_g_a ≈ 0.5 ~ 1.0
-  --progress_loss_weight 0.15 ~ 0.5    # 建议 goal_loss_weight / 2，给 penalize-away 中等权重
-  ```
-  例：若当前 ratio_g_a ≈ 20（goal 强 20×），则把 `--goal_loss_weight` 从当前值缩小 20× / 到之前的 1/40，达到 ratio_g_a ≈ 0.5 附近即可。
-- **预期梯度分布（重训后在训练日志中观察）**：
-  - 每 100 step 的 `action_loss_weighted` 和 `goal_loss_weighted` 量级接近（ratio 在 0.3~2.0 范围内波动）
-  - `progress_loss_raw` 不再恒=0，偶尔能看到非零值触发（说明 penalize-away 起作用）
-- **优点**：无需改代码，一晚上就能跑完对照实验，最快验证根因是否命中。
-
-##### 方案 B · 修 progress_loss + 加 per-step 能量正则（代码小改，更治本）
-- **触发条件（基于 P0 + 方案 A 的结果）**：
-  1. P0 显示 `progress_loss_raw ≡ 0`（L_progress 的 relu 永远 >0 不触发，缺乏 bonus 信号）
-  2. 方案 A 比例已经调到 1:1 左右、但 Smoke-2 验收仍有 10 步超调（单步尺度仍 > GT 的 10×）
-- **代码改动 1 · progress loss 增加 bonus 项（pointworld/losses.py:209-212）**：
-  ```python
-  # 原代码（只有惩罚，没有奖励）：
-  # progress_joint_loss = torch.relu(q_end_err - q_start_err).mean()
-  #
-  # 修改后：加 bonus 负梯度，让「越跑越近」也拿到明确的监督信号
-  progress_away   = torch.relu(q_end_err - q_start_err).mean()   # (保留)  penalize moving AWAY from goal
-  progress_bonus  = torch.relu(q_start_err - q_end_err).mean()   # (新增) reward moving TOWARDS goal
-  alpha_progress  = 0.5   # hyperparam，推荐 0.3 ~ 0.7（不要超过 1.0）
-  progress_joint_loss = progress_away - alpha_progress * progress_bonus
-  ```
-- **代码改动 2 · 新增 per-step 尺度正则（显式压 40× 膨胀）**：
-  在 `_compute_goal_progress_losses_joint` 的 return 前新增一个返回值，或在 `internal_loss_fn` 内直接构造并计入 `total_loss`：
-  ```python
-  # 加到 internal_loss_fn，在 λ_g * L_g + λ_p * L_p 之后加一项 λ_reg * L_reg_scale：
-  pred_dq_for_loss = outputs.get("delta_q_actions_for_loss", outputs.get("delta_q_actions"))
-  if pred_dq_for_loss is not None:
-      # E[ || dq_step ||₂² ] —— 在 GT 真实尺度（0.015 rad/step）下期望 ≈ 2e-4
-      step_scale_reg = pred_dq_for_loss.norm(dim=-1).square().mean()
-      reg_scale_lambda = 1e-3      # hyperparam：1e-4 ~ 1e-3 开始试，过大则压制 action loss
-      total_loss = total_loss + reg_scale_lambda * step_scale_reg
-      log_dict["step_scale_reg_raw"]      = float(step_scale_reg.detach().item())
-      log_dict["step_scale_reg_weighted"] = float((reg_scale_lambda * step_scale_reg).detach().item())
-      log_dict["step_scale_reg_weight"]   = float(reg_scale_lambda)
-  ```
-- **优点**：从损失定义层面补上 final-only 的梯度结构缺陷，方案 A 只能「止血」，方案 B 才能治本让 action 在 H=10 步内真的按 horizon 分配尺度。 |
-
-#### P2（验收标准，重训 version2 后跑 Smoke-2）
-对照以下 3 条即可宣布问题解决：
-1. `action/delta_q_pred_l2_last/mean ≈ 0.01 ~ 0.05 rad`（单步量级回到 GT 0.015 rad 的 ±3×，不再是 0.65）
-2. `goal/q_improvement/mean > 0`（正向收敛，success>0 就 OK，数值不用高）
-3. `goal/q_success_at_0p05/mean > 0.0`（只要 > 0 就说明方向 + 尺度同时对了；成功率可在后续精调）
-
-### 涉及文件 / 代码行
-| 文件 | 行 | 作用 |
-|---|---|---|
-| `eval_action.py` | 265–285 | joint-space goal/success 定义（含 `chunk_target_step` 取 q_goal） |
-| `pointworld/losses.py` | 168–205 | `_compute_goal_progress_losses_joint()` 训练期 goal/progress loss 定义，**与评估期保持相同的 try/except 顺序（先 False，不要调换）** |
-| `pointworld/losses.py` | 47–86 | `_rollout_terminal_delta_q_joints()`：默认 False 路径正确；True 是死代码（§五） |
-| `pointworld/pi_action_head.py` | 323–344, 359–378 | `build_delta_q_action_targets()` + `normalize/denormalize` 的 action_q_scale 口径 |
-| `pointworld/base.py` | 684–696 | `_build_action_condition_tokens` goal 注入位置（候选 4 出问题的地方） |
-
-### 已修正的 P0 二分实验（无需新 ckpt，纯评估代码侧）
-> ⚠️ 原方案「CKPT=预训练 model-best vs version1」**完全不成立**：vanilla PointWorld 是纯 3D 世界模型，state_dict 内根本没有 `*.pi_action_head.*` 键，严格加载直接 Missing key 报错，评估完全跑不起来。
-> 
-> 正确二分：在评估代码里构造一个「已知正确的 GT oracle 智能体」，直接验证评估管线本身（rollout + q_goal 定义）是否有方向性 bug。
-
-#### 实验方法（`eval_action.py` 新增 `OVERRIDE_Q_ACTION_WITH_GT=1` debug hook）
-1. **开关**：`export OVERRIDE_Q_ACTION_WITH_GT=1` 后重跑 Smoke-2（用**现有任何 action ckpt 都行**，version1 即可）。
-2. **Hook 行为**：在 `compute_batch_action_metrics()` 里，用和训练侧完全一致的公式 `joints[:,1:H+1] - joints[:,:H]` + 末尾 pad，从 `data_dict["joint_positions"]` 推导出 **GT delta_q oracle**，直接替换模型的 `pred_q` 喂给后续 rollout/goal 代码。
-3. **自证启用**：Hook 激活后，metrics 中会出现 `_debug/override_q_action_with_gt = 1.0`，跑完先 grep 这个键，防止静默跳过。
-
-#### 结果判断表（必须先跑这个，其他所有动作等结果）
-
-| GT hook 后 `goal/q_improvement/mean` | 根因大类 | 下一步（按分支走） |
-|---|---|---|
-| **仍然 ≤ -1 rad，全负** | ✅ **评估管线 Bug**（候选 2 命中）：`q_goal = joints[:,min(H,Tj-1),:]` 恰好落在回摆/过冲帧，chunk_target_step 定义与任务语义不一致。 | 打印一批 clip 的 `\|\|q0-q_goal\|\|₂` vs `\|\|episode_end_frame - q_goal\|\|₂`；小实验把 q_goal 改成 `joints[:, -1, :]`（episode 终点而非 chunk 终点）看 q_improvement 是否转正。 |
-| **> 0 或至少 ≳ -0.1 rad**（接近 0 或正） | ✅ **训练期 / 权重 Bug**（候选 1、3、4）：评估管线本身正确，问题在权重学到的梯度方向反向。 | 先验证候选 3：训练期打印 `normalized_action_targets.abs().mean()`；若稳定 ≈1.0 = 全饱和，调大 `action_q_scale` 到 `~2-3 × std_per_dim` 或关 clip → 重训 version2；同时核对候选 4（goal_token 是否恒零）。 |
-
-### 死代码修复（与当前现象无直接因果，但为远期布局消除定时炸弹，P1 低优先级）
-`docs/data_check_results.md §五 5.2` 指出 `_rollout_terminal_delta_q_joints` 的 `gripper_channel=True` 分支对所有可预见输入都是**死代码**，且其中的 `dq = dq_actions[..., :6]` 逻辑与 Panda 7 关节 URDF 硬矛盾（如果未来做 8-slot「7joint + gripper」，会直接把 q7 关节丢掉）。P1 独立修复（不影响当前数据的数值）：
-```python
-# pointworld/losses.py:66-71（gripper_channel=True 分支）
-# 原（错）：dq = delta_q_actions[..., :6]   ← 对未来 8-slot 会丢 q7
-# 修（正）：dq = delta_q_actions[..., :-1]  ← 截最后 1 槽（gripper），7/8-slot 均正确
-```
-该修复对当前 Da=7 纯关节路径（gripper_channel=False，默认）无任何数值影响，仅消除未来 8-slot 的定时炸弹以及注释中「6 个机械臂关节」与 URDF 的硬矛盾。
-
----
-
-## 附：修复推进 Checklist（按顺序，上一步不过不做下一步）
-
-```
-□ Phase 0：前置健康检查（已全部跑完 / 已实锤排除，可跳过复核）
-  □ Smoke-1 必备 5 键齐全且 finite：action/delta_q_pred_l2_last/mean、goal/q_final_err/mean、
-    world/epe_mean/mean、world/confidence_mean/mean、meta/world_ran_rate/mean
-  □ Smoke-1 meta/world_ran_rate/mean ≈ 1.0
-  □ Smoke-2 因果硬底线：world_ran_rate < 1e-6  AND  world_skipped_confidence_rate ≈ 1.0
-  □ ao 分支下 world/confidence_mean 键不出现（eval_action.py gate 已修，防止口径误导）
-  □ ✅ norm_stats / clip 全饱和：DEBUG_NORM_STATS 实锤 saturation = 0.00%（排除）
-  □ ✅ goal_conditioned goal_token 恒零：DEBUG_GOAL_TOKEN 实锤 batch_std ≈ 0.007~0.008（>0，排除）
-
-□ Phase 1（P0，已完成，结论：评估管线正确，根因在训练期）
-  □ 确认 eval_action.py 已合入 OVERRIDE_Q_ACTION_WITH_GT=1 debug hook ✓
-  □ export OVERRIDE_Q_ACTION_WITH_GT=1 ✓
-  □ 跑 Smoke-2（MODE=action_only，EVAL_NUM_BATCHES=-1，CKPT=version1/model-last.pt） ✓
-  □ 验证 hook 真启用：_debug/override_q_action_with_gt/mean = 1.0 ✓
-  □ 结果：GT oracle 下 q_final_err≈1.9e-9 rad、q_improvement=+0.2024 rad、success=100%
-       → 直接命中 Phase 2-B（训练期 Bug），2-A（q_goal 回摆帧）100% 排除 ✓
-
-□ Phase 2-B0（P0，★ 必须先跑，定量校准 loss 结构）：打印训练期 loss 权重与比例
-  □ 在 pointworld/losses.py internal_loss_fn 最后 return 前插 debug print：
-      every 100 step 打印 action/goal/progress 三项的 raw、λ_weight、weighted（共 9 个数字）
-  □ 额外打印两个梯度比例：
-        ratio_g_a = goal_loss_weighted   / max(action_loss_weighted, 1e-12)
-        ratio_p_a = progress_loss_weighted / max(action_loss_weighted, 1e-12)
-  □ 诊断：
-      · ratio_g_a > 5 → λ_g 过大，final-only 梯度压过步级 L2
-      · progress_loss_raw 稳定 ≈ 0 → progress 几乎不触发，只有 goal 在驱动
-      · action_loss_raw / goal_loss_raw < 0.01 → 即使 λ=1:1，goal 梯度仍占 99%+
-
-□ Phase 2-B1（P1，依据 B0 结果选方案 A 或 B，重训 version2）
-  □ 方案 A（首选，代码零改动，仅 CLI）：命中 ratio_g_a > 5 或 ratio_p_a > 5
-       → 调 --goal_loss_weight 使训练期 ratio_g_a ≈ 0.5~1.0（action 梯度≈goal 梯度对半）
-       → 同时 --progress_loss_weight ≈ goal_loss_weight / 2（给 penalize-away 中等权重）
-  □ 方案 B（代码小改，更治本）：P0 显示 L_progress 永远不触发，或方案 A 仍有 10 步超调
-       → pointworld/losses.py:212 修 progress_loss：
-            relu(end-start).mean()  →  加 bonus 项 - 0.5 * relu(start-end).mean()
-       → 新增 horizon-aware 能量正则项（压单步尺度 ×40 膨胀）：
-            step_scale_reg = pred_delta_q.norm(dim=-1).square().mean()，λ_reg≈1e-3
-  □ 重训 version2（至少 50 epoch 或 10000 step，观察 action_loss_raw / goal_loss_raw 收敛比）
-
-□ Phase 2-B2（P2，验收标准，version2 重跑 Smoke-2 以下 3 条必须全通过）
-  □ action/delta_q_pred_l2_last/mean ≈ 0.01 ~ 0.05 rad
-       （单步量级回到 GT 0.015 rad 的 ±3×，不再是 0.65 rad）
-  □ goal/q_improvement/mean > 0（正向收敛即可，数值不必很大）
-  □ goal/q_success_at_0p05/mean > 0（只要 > 0 就说明方向 + 尺度同时对了）
-
-□ Phase 3（P1，独立低优先级死代码修复，任何时候顺手做即可）
-  □ pointworld/losses.py:67-71 gripper_channel=True 分支：
-      将 dq = delta_q_actions[..., :6] 改为 [..., :-1]（截最后 1 槽，不丢 q7）
-  □ 该修对当前 Da=7 纯关节默认路径（gripper_channel=False）无数值影响，仅消除远期 8-slot 的
-      丢关节隐患；绝对不要动 eval_action.py 与 losses.py 两处 rollout 的 try/except 顺序
-      （当前默认 False 路径是正确的，调换是纯退化 + 异常栈开销）
-```
+下一步阶段 P-2-C 详细列点（为什么这么做 + 怎么做）
+核心结论：
+1. 「步尺度问题」 ：10 锚点 delta_q_last 全部在标准 1（≤ 0.05 rad）的 ±13 mrad 盆地里，不需要再调 ni / dq_cap，根因 P-2-1 的修复永久成立。
+2. 「bonus 结构冲突」 ：progress_bonus 结构只要给「终点越近奖励越多」就和逐帧 GT delta_q 监督冲突（鼓励直线投机解，eval 反向），不再启用。
+3. 当前唯一剩下的问题就是「训练量不够导致的泛化盆地」 ：
+  - 现在 best ckpt q_improve=-0.0529 rad，转正门槛只差 0.053 rad = 53 milliradian
+  - 换算成 joint 空间只是 q_final_err 从 0.255 rad → 0.20 rad（减少 22%），末端位置从 13 cm 降到约 10 cm
+  - 这个量级的进步只能靠「goal_w 轻微上调（让 final 点的精确监督更有效）+ 正则轻微放松（让让步尺度不顶死在硬 cap 上无法沿可行路径靠近）+ 训练量翻倍（5k→10k，让 goal_w 的监督信号能完整泛化到全量 eval 集）」这三条同时做， 没有别的自由度了 （如果调 goal_w>1 就和当时 bonus α=0.5 一样会学直线投机解，如果 λ_reg > 5 只会让 delta_q_last 顶到 dq_cap 上超调更严重）。
+下一步 (参数对照 + 验收门槛)： 
+1：train.sh 开 stage_2 的新训练（10k step，3 个参数微调）
+参数 Diff 表（相对 stage_1）：
+参数  
+stage_1（当前）
+ stage_2（下一步）
+改的原因
+max_train_steps  
+5000
+10000 （2×）
+让 goal_w=0.75 的最终精确监督泛化到全 eval 集（小 subset 转正的信号放大到全量集），信噪比提高到锚点排名不漂移的程度
+save_freq
+ 500 
+1000（10 锚点 ckpt 不变） 
+10k step 也是 10 个锚点 1000/2000/…/10000 + last，eval 次数一样多，不多占磁盘
+eval_freq
+1000
+2000
+（评估 5 次） 省评估时间，10k 步每 2k eval 一次正好 5 次
+goal_loss_weight
+0.5
+0.75（+50%）
+ 让 final 点精确落 q_goal 的监督梯度占比从 5%→7.5%，但仍 < 1（和逐帧 GT delta_q 同方向，不会像 bonus 那样鼓励投机）→ 预计 q_final 从 0.255→0.20 rad，正好跨过转正门槛
+step_scale_reg_weight
+5.0
+3.0（-40%） 
+stage_1 10 锚点 delta_q_last 被压在 0.041 0.054 rad 贴紧 dq_cap，正则太强「让步函数无法沿可行构型路径接近 q_goal（只能硬顶 cap 走最短方向，结果超调）」。放松到 3 让步尺度有 10% 弹性空间，沿构型空间合法方向靠近 q_goal 1 2°就足够跨过转正门槛
+progress_loss_weight / unfreeze schedule / dq_cap / ni
+保持不变（1.0 / 500-1500-3000 / 1.075 / 50）
+同上，不动
+bonus 已废弃，分期 unfreeze 10k 也合适，dq_cap/ni 已实锤正确
+2：验收门槛
+门槛   
+对应指标
+stage_1 best 
+当前值
+stage_2 
+目标值
+转正
+q_improvement > 0
+-0.0529
+≥ +0.01 rad（显著正，不是小 subset 的噪音转正）
+终点比起点近（泛化转正）
+q_final_err / q_start_err < 1
+1.261
+0.90（终点比起点近 10% 以上，稳）
+末端位置首次到 5cm 内（纯到达率 SR_POS 非零）
+sr_pos@5cm > 0%
+0.0%
+≥ 5%（至少 5% 样本末端 XYZ 距目标 ≤ 5cm，实锤物理到达）
+步尺度合规不退化（不许过拟合后又膨胀）
+delta_q_pred_l2_last < 0.06 rad
+0.0474
+≤ 0.055 rad（放松到 λ_reg=3 后不突破标准 1 太多，留 10% 余量）
